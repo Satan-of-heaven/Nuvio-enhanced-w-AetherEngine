@@ -1,0 +1,258 @@
+name: Publish Aether Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: GitHub Actions run ID containing the built IPA artifact
+        required: true
+        type: string
+      tag:
+        description: Release tag matching CFBundleShortVersionString (e.g. 1.1.0-beta.11)
+        required: true
+        type: string
+      title:
+        description: Optional release title (defaults to "Nuvio Aether <tag>")
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: Mark as prerelease and update store-beta.json instead of store.json
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-aether-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify IPA, publish release, and update sideload source
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.tag }}
+      RELEASE_TITLE: ${{ inputs.title != '' && inputs.title || format('Nuvio Aether {0}', inputs.tag) }}
+      IS_PRERELEASE: ${{ inputs.prerelease && 'true' || 'false' }}
+      RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
+      SOURCE_FILE: ${{ inputs.prerelease && 'store-beta.json' || 'store.json' }}
+
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Download IPA artifact
+        run: |
+          mkdir -p artifact-out
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --dir artifact-out
+          ipa_file="$(find artifact-out -type f -name '*.ipa' | head -n 1)"
+          if [[ -z "${ipa_file}" ]]; then
+            echo "No .ipa file found in artifact from run ${RUN_ID}." >&2
+            find artifact-out -maxdepth 3 >&2 || true
+            exit 1
+          fi
+          echo "IPA_FILE=${ipa_file}" >> "${GITHUB_ENV}"
+          echo "IPA_NAME=$(basename "${ipa_file}")" >> "${GITHUB_ENV}"
+          ls -lh "${ipa_file}"
+
+      - name: Verify unsigned IPA and generate release notes
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import plistlib
+          import re
+          import textwrap
+          import zipfile
+          from pathlib import Path
+
+          ipa_path = Path(os.environ["IPA_FILE"])
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = os.environ["RELEASE_BRANCH"]
+          notes_path = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+          app_info_key = "Payload/Nuvio Aether.app/Info.plist"
+          widget_info_key = "Payload/Nuvio Aether.app/PlugIns/DownloadsWidgetExtension.appex/Info.plist"
+          frameworks_prefix = "Payload/Nuvio Aether.app/Frameworks/"
+
+          with zipfile.ZipFile(ipa_path) as zf:
+              names = zf.namelist()
+              if app_info_key not in names:
+                  app_plists = [n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+                  raise ValueError(f"Expected {app_info_key}, found: {app_plists}")
+              if widget_info_key not in names:
+                  raise ValueError(f"Missing widget extension Info.plist: {widget_info_key}")
+              signed_entries = [n for n in names if "_CodeSignature/" in n]
+              if signed_entries:
+                  raise ValueError(f"IPA is unexpectedly signed: {signed_entries[:5]}")
+
+              app_info = plistlib.loads(zf.read(app_info_key))
+              widget_info = plistlib.loads(zf.read(widget_info_key))
+
+              bundle_id = app_info.get("CFBundleIdentifier")
+              display_name = app_info.get("CFBundleDisplayName")
+              short_version = app_info.get("CFBundleShortVersionString")
+              build_version = app_info.get("CFBundleVersion")
+              min_os = app_info.get("MinimumOSVersion")
+              widget_bundle_id = widget_info.get("CFBundleIdentifier")
+
+              assert bundle_id == "com.nuvio.aether", f"Unexpected bundle ID: {bundle_id}"
+              assert display_name == "Nuvio Aether", f"Unexpected display name: {display_name}"
+              assert short_version == tag, f"Version {short_version} != tag {tag}"
+              assert min_os == "17.4", f"Unexpected MinimumOSVersion: {min_os}"
+              assert widget_bundle_id == "com.nuvio.aether.DownloadsWidgetExtension", (
+                  f"Unexpected widget bundle ID: {widget_bundle_id}"
+              )
+
+              frameworks = set()
+              for name in names:
+                  if not name.startswith(frameworks_prefix):
+                      continue
+                  rel = name[len(frameworks_prefix):]
+                  top = rel.split("/", 1)[0]
+                  if top.endswith(".framework"):
+                      frameworks.add(top)
+              sorted_frameworks = sorted(frameworks)
+              if not any(fw.startswith("AetherLib") for fw in sorted_frameworks):
+                  raise ValueError(f"No AetherLib*.framework found in: {sorted_frameworks}")
+              mpv_frameworks = [fw for fw in sorted_frameworks if "mpv" in fw.lower()]
+              if mpv_frameworks:
+                  raise ValueError(f"Unexpected mpv frameworks still bundled: {mpv_frameworks}")
+
+          size = ipa_path.stat().st_size
+          h = hashlib.sha256()
+          with ipa_path.open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          digest = h.hexdigest()
+
+          source_url = f"https://github.com/{repo}/raw/refs/heads/{branch}/store.json"
+          frameworks_str = ", ".join(sorted_frameworks)
+
+          notes = textwrap.dedent(f"""\
+              ## SideStore / SideInstaller Source
+
+              ```
+              {source_url}
+              ```
+
+              Add this URL in SideStore / SideInstaller → **Sources** to install **Nuvio Aether** and receive updates in place alongside regular **Nuvio Enhanced** (`com.nuvio.media`).
+
+              ## What's Changed
+              - Built on **NuvioMobile-Enhanced `1.1.0-beta.11`** (`a69544a0`, build `{build_version}`) with all `composeApp` UI, Smart Streams, catalogs, and batch downloads kept intact.
+              - Replaced **MPVKit** with **AetherEngine 7.x (`>= 7.87.0`)** on iOS for:
+                - Native **E-AC-3 Dolby Atmos / multichannel Spatial Audio**
+                - **Dolby Vision** Profiles 5/7/8 and **VideoToolbox** hardware decode
+                - Night Mode audio shaping
+                - Native text and bitmap (`CGImage`) subtitle overlay (`AetherSubtitleOverlayView`)
+                - Picture in Picture via `PictureInPictureSession`
+              - Configured side-by-side identity: **Nuvio Aether** (`{bundle_id}` + `{widget_bundle_id}`).
+              - Requires **iOS {min_os} or later** (AetherEngine platform floor).
+
+              ## Stubbed `libmpv`-only Hooks
+              - Seek-bar thumbnail previews
+              - AudioSync FFmpeg spot reader
+              - Anime shaders and frame interpolation
+              - `libass`-specific options
+
+              ## Verification
+              - **File:** `{ipa_path.name}`
+              - **Bundle ID:** `{bundle_id}`
+              - **Widget Bundle ID:** `{widget_bundle_id}`
+              - **Display Name:** `{display_name}`
+              - **Version / Build:** `{short_version}` (`{build_version}`)
+              - **MinimumOSVersion:** `{min_os}`
+              - **Unsigned:** `true` (`_CodeSignature` absent)
+              - **Size:** `{size}` bytes ({size / (1024 * 1024):.2f} MiB)
+              - **SHA-256:** `{digest}`
+              - **Embedded Frameworks:** `{frameworks_str}`
+          """)
+          notes_path.write_text(notes, encoding="utf-8")
+
+          with summary_path.open("a", encoding="utf-8") as sf:
+              sf.write(notes)
+
+          print(f"Verified {ipa_path.name}: {size} bytes, sha256={digest}")
+          print(f"Frameworks: {frameworks_str}")
+          PY
+
+      - name: Publish GitHub Release
+        run: |
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating asset and notes."
+            gh release upload "${TAG}" "${IPA_FILE}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${RELEASE_TITLE}" --notes-file "${notes_file}"
+          else
+            flags=(
+              --repo "${GITHUB_REPOSITORY}"
+              --target "${RELEASE_BRANCH}"
+              --title "${RELEASE_TITLE}"
+              --notes-file "${notes_file}"
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${IPA_FILE}" "${flags[@]}"
+          fi
+
+      - name: Update sideload source JSON
+        run: |
+          release_json="${RUNNER_TEMP}/release.json"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "${release_json}"
+
+          release_date="$(jq -r '.published_at // empty' "${release_json}")"
+          download_url="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .browser_download_url' "${release_json}")"
+          remote_size="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .size' "${release_json}")"
+          remote_digest="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .digest // empty' "${release_json}")"
+          local_size="$(stat -c '%s' "${IPA_FILE}")"
+          local_digest="$(sha256sum "${IPA_FILE}" | awk '{print $1}')"
+
+          if [[ -z "${release_date}" || -z "${download_url}" ]]; then
+            echo "Missing published_at or download_url for ${TAG} / ${IPA_NAME}" >&2
+            exit 1
+          fi
+          if [[ "${remote_size}" != "${local_size}" ]]; then
+            echo "Published IPA size ${remote_size} does not match local size ${local_size}." >&2
+            exit 1
+          fi
+          if [[ -n "${remote_digest}" && "${remote_digest}" != "sha256:${local_digest}" ]]; then
+            echo "Published IPA digest ${remote_digest} does not match local sha256:${local_digest}." >&2
+            exit 1
+          fi
+
+          python3 scripts/update-store-source.py \
+            --source "${SOURCE_FILE}" \
+            --ipa "${IPA_FILE}" \
+            --release-notes "${notes_file}" \
+            --release-version "${TAG%-beta}" \
+            --release-date "${release_date}" \
+            --download-url "${download_url}"
+
+          if [[ -z "$(git status --porcelain -- "${SOURCE_FILE}")" ]]; then
+            echo "${SOURCE_FILE} is already current for ${TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${SOURCE_FILE}"
+          if [[ "${SOURCE_FILE}" == "store-beta.json" ]]; then
+            git commit -m "chore(store-beta): publish ${TAG}"
+          else
+            git commit -m "chore(store): publish ${TAG}"
+          fi
+          git pull --rebase origin "${RELEASE_BRANCH}"
+          git push origin "HEAD:${RELEASE_BRANCH}"
