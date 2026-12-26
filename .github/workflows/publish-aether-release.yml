@@ -99,7 +99,10 @@ jobs:
                   widget_info_key = f"{app_dir}/PlugIns/DownloadsWidgetExtension.appex/Info.plist"
                   frameworks_prefix = f"{app_dir}/Frameworks/"
 
-                  signed_entries = [n for n in names if "_CodeSignature/" in n]
+                  signed_entries = [
+                      n for n in names
+                      if re.match(r"^Payload/[^/]+\.app(?:/PlugIns/[^/]+\.appex)?/_CodeSignature/", n)
+                  ]
                   app_info = plistlib.loads(zf.read(app_info_key))
                   widget_info = plistlib.loads(zf.read(widget_info_key)) if widget_info_key in names else None
 
@@ -198,7 +201,7 @@ jobs:
                   - **Display Name:** `{effective_name}`
                   - **Version / Build:** `{short_version}` (`{build_version}`)
                   - **MinimumOSVersion:** `{min_os}`
-                  - **Unsigned:** `true` (`_CodeSignature` absent)
+                  - **Unsigned:** `true` (app & widget extension `_CodeSignature` absent; prebuilt `AetherLib*` frameworks are re-signed on sideload)
                   - **Size:** `{size}` bytes ({size / (1024 * 1024):.2f} MiB)
                   - **SHA-256:** `{digest}`
                   - **Embedded Frameworks:** `{frameworks_str}`
