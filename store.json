@@ -18,7 +18,18 @@
       "iconURL": "https://raw.githubusercontent.com/Satan-of-heaven/Nuvio-enhanced-w-AetherEngine/enhanced/iosApp/iosApp/Assets.xcassets/AppIconArcticBlue.appiconset/app-icon-1024.png",
       "tintColor": "#00BCD4",
       "category": "entertainment",
-      "versions": [],
+      "versions": [
+        {
+          "version": "1.1.0-beta.11",
+          "buildVersion": "169",
+          "date": "2026-12-26T20:49:54Z",
+          "localizedDescription": "## SideStore / SideInstaller Source\n\n```\nhttps://github.com/Satan-of-heaven/Nuvio-enhanced-w-AetherEngine/raw/refs/heads/enhanced/store.json\n```\n\nAdd this URL in SideStore / SideInstaller → **Sources** to install **Nuvio Aether** and receive updates in place alongside regular **Nuvio Enhanced** (`com.nuvio.media`).\n\n## What's Changed\n- Built on **NuvioMobile-Enhanced `1.1.0-beta.11`** (`a69544a0`, build `169`) with all `composeApp` UI, Smart Streams, catalogs, and batch downloads kept intact.\n- Replaced **MPVKit** with **AetherEngine 7.x (`>= 7.87.0`)** on iOS for:\n  - Native **E-AC-3 Dolby Atmos / multichannel Spatial Audio**\n  - **Dolby Vision** Profiles 5/7/8 and **VideoToolbox** hardware decode\n  - Night Mode audio shaping\n  - Native text and bitmap (`CGImage`) subtitle overlay (`AetherSubtitleOverlayView`)\n  - Picture in Picture via `PictureInPictureSession`\n- Configured side-by-side identity: **Nuvio Aether** (`com.nuvio.aether` + `com.nuvio.aether.DownloadsWidgetExtension`).\n- Requires **iOS 17.4 or later** (AetherEngine platform floor).\n\n## Stubbed `libmpv`-only Hooks\n- Seek-bar thumbnail previews\n- AudioSync FFmpeg spot reader\n- Anime shaders and frame interpolation\n- `libass`-specific options\n\n## Verification\n- **File:** `nuvio-aether-1.1.0-beta.11-release.ipa`\n- **Bundle ID:** `com.nuvio.aether`\n- **Widget Bundle ID:** `com.nuvio.aether.DownloadsWidgetExtension`\n- **Display Name:** `Nuvio Aether`\n- **Version / Build:** `1.1.0-beta.11` (`169`)\n- **MinimumOSVersion:** `17.4`\n- **Unsigned:** `true` (app & widget extension `_CodeSignature` absent; prebuilt `AetherLib*` frameworks are re-signed on sideload)\n- **Size:** `99586459` bytes (94.97 MiB)\n- **SHA-256:** `788470f1fa408f9de9258f7da2e75e8a284a781a1247f3fee9fc7bbd0888c98c`\n- **Embedded Frameworks:** `AetherLibavcodec.framework, AetherLibavfilter.framework, AetherLibavformat.framework, AetherLibavutil.framework, AetherLibdav1d.framework, AetherLibswresample.framework, AetherLibswscale.framework, AetherLibzimg.framework, AetherLibzvbi.framework, SherpaOnnxC.framework, onnxruntime.framework`\n",
+          "downloadURL": "https://github.com/Satan-of-heaven/Nuvio-enhanced-w-AetherEngine/releases/download/1.1.0-beta.11/nuvio-aether-1.1.0-beta.11-release.ipa",
+          "size": 99586459,
+          "sha256": "788470f1fa408f9de9258f7da2e75e8a284a781a1247f3fee9fc7bbd0888c98c",
+          "minOSVersion": "17.4"
+        }
+      ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
