@@ -68,7 +68,16 @@ jobs:
 
       - name: Verify Apple toolchain
         run: |
+          if [[ ! -d "${DEVELOPER_DIR}" ]]; then
+            detected="$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "${detected}" ]]; then
+              echo "DEVELOPER_DIR=${detected}" >> "${GITHUB_ENV}"
+              export DEVELOPER_DIR="${detected}"
+            fi
+          fi
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
           xcodebuild -version
+          swift --version
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Configure runtime properties
