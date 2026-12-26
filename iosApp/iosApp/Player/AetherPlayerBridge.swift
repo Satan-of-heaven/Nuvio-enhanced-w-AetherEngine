@@ -28,7 +28,7 @@ struct AetherBridgeChapter: Equatable {
     let title: String
 }
 
-private struct AetherBridgeStateSnapshot {
+struct AetherBridgeStateSnapshot {
     var isLoading: Bool = true
     var isOpening: Bool = true
     var isPlaying: Bool = false
@@ -975,7 +975,7 @@ final class AetherPlayerViewController: UIViewController {
         subtitles: [AetherPluginSubtitle],
         lavfOptions: String
     ) {
-        guard !isDestroyed, let engine else { return }
+        guard !isDestroyed, engine != nil else { return }
 
         currentSourceUrl = urlString
         currentAudioUrl = audioUrl
@@ -1882,7 +1882,7 @@ final class AetherPlayerViewController: UIViewController {
         case volumeDown = "volume_down"
         case exit
 
-        init?(key: UIKey) {
+        @MainActor init?(key: UIKey) {
             switch key.charactersIgnoringModifiers {
             case UIKeyCommand.inputEscape: self = .exit
             case UIKeyCommand.inputLeftArrow: self = .seekBackward
