@@ -144,7 +144,7 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
 
     func loadFile(url: String) {
         runOnMain { vc in
-            vc.loadFile(url, audioUrl: nil, requestHeaders: [:], subtitles: [], lavfOptions: "")
+            vc.loadFile(url, audioUrl: nil, requestHeaders: [:], subtitles: [], lavfOptions: nil)
         }
     }
 
@@ -267,8 +267,23 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
         saturation: Int32,
         gamma: Int32
     ) {
+        let config = VideoOutputConfig(
+            hardwareDecoder: hardwareDecoder,
+            targetColorspaceHint: targetColorspaceHint,
+            toneMapping: toneMapping,
+            hdrComputePeak: hdrComputePeak,
+            targetPrimaries: targetPrimaries,
+            targetTransfer: targetTransfer,
+            extendedDynamicRange: extendedDynamicRange,
+            deband: deband,
+            interpolation: interpolation,
+            brightness: Int(brightness),
+            contrast: Int(contrast),
+            saturation: Int(saturation),
+            gamma: Int(gamma)
+        )
         runOnMain { vc in
-            vc.configureVideoOutput(hardwareDecoder: hardwareDecoder)
+            vc.configureVideoOutput(config)
         }
     }
 
@@ -277,11 +292,15 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     }
 
     func setAnimeShaderPaths(paths: [String]) {
-        // libmpv GLSL shaders are not used on AetherEngine; safely no-op.
+        runOnMain { vc in
+            vc.setAnimeShaderPaths(paths)
+        }
     }
 
     func setMotionInterpolation(enabled: Bool) {
-        // libmpv interpolation is not used on AetherEngine; safely no-op.
+        runOnMain { vc in
+            vc.setMotionInterpolation(enabled)
+        }
     }
 
     func setNightMode(enabled: Bool, filter: String, label: String) {
@@ -469,7 +488,10 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
                 fontSize: fontSize,
                 subPos: Int(subPos),
                 stripSdh: stripSdh,
-                styledOverlay: styledOverlay
+                styledOverlay: styledOverlay,
+                outlineBlur: Int(outlineBlur),
+                customizeAss: customizeAss,
+                assScale: assScale
             )
         }
     }
@@ -610,6 +632,34 @@ struct AetherPluginSubtitle {
     let headers: [String: String]?
 }
 
+struct VideoOutputConfig: Equatable {
+    let hardwareDecoder: String
+    let targetColorspaceHint: Bool
+    let toneMapping: String
+    let hdrComputePeak: Bool
+    let targetPrimaries: String
+    let targetTransfer: String
+    let extendedDynamicRange: Bool
+    let deband: Bool
+    let interpolation: Bool
+    let brightness: Int
+    let contrast: Int
+    let saturation: Int
+    let gamma: Int
+}
+
+private struct EffectiveVideoOptions: Equatable {
+    let preferredDecodePath: DecodePath
+    let matchContentEnabled: Bool
+    let dolbyVisionHandling: DolbyVisionHandling
+    let hdr10PlusHandling: HDR10PlusHandling
+    let targetPeakNits: Double?
+    let upscalesVideo: Bool
+    let lineArt: LineArtSettings?
+    let deinterlaceFieldRate: DeinterlaceFieldRate
+    let deinterlaceDecomb: Bool
+}
+
 // MARK: - AetherEngine Player View Controller
 
 @MainActor
@@ -620,12 +670,15 @@ final class AetherPlayerViewController: UIViewController {
     private var engine: AetherEngine?
     private let playerView = AetherPlayerView()
     private let subtitleOverlay = AetherSubtitleOverlayView()
+    private let pipSubtitleRenderer = AetherPiPSubtitleRenderer()
     private var pipSession: PictureInPictureSession?
     private lazy var nowPlayingController = PlayerNowPlayingController(owner: self)
 
     private var cancellables: Set<AnyCancellable> = []
     private var loadTask: Task<Void, Never>?
     private var seekTask: Task<Void, Never>?
+    private var optionsReloadTask: Task<Void, Never>?
+    private var volumeBoostTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
 
     private var isDestroyed = false
@@ -646,13 +699,24 @@ final class AetherPlayerViewController: UIViewController {
     private var currentZoomScale: CGFloat = 1.0
     private var currentResizeMode: Int = 0
     private var preferredDecodePath: DecodePath = .automatic
+    private var targetColorspaceHintEnabled: Bool = true
+    private var toneMappingMode: String = "auto"
+    private var extendedDynamicRangeEnabled: Bool = true
+    private var animeLineArtSettings: LineArtSettings? = nil
+    private var motionInterpolationEnabled: Bool = false
+    private var lastAppliedVideoOptions: EffectiveVideoOptions? = nil
+    private var didWarnUnsupportedVideoAdjustments = false
     private var preferredAudioLanguages: [String] = ["en", "de"]
     private let preferredSubtitleLanguages: [String] = ["en", "de"]
+    private var nightModeEnabled: Bool = false
+    private var nightModeFilter: String = ""
     private var currentAudioShaping: AudioShaping = AudioShaping()
 
     private var subtitleDelaySeconds: Double = 0.0
     private var currentSubtitleStyle = AetherSubtitleStyle()
     private var lastReportedSubtitleText: String = ""
+    private var lastActivePlainSubtitleText: String = ""
+    private var lastReportedAssOverride: String = "no"
     private var pendingExternalSubtitleUrl: String?
     private var addedExternalTracksByUrl: [String: Int] = [:]
     private var externalTrackIds: Set<Int> = []
@@ -684,6 +748,8 @@ final class AetherPlayerViewController: UIViewController {
     deinit {
         loadTask?.cancel()
         seekTask?.cancel()
+        optionsReloadTask?.cancel()
+        volumeBoostTask?.cancel()
     }
 
     // MARK: - View Lifecycle
@@ -777,6 +843,14 @@ final class AetherPlayerViewController: UIViewController {
             instance.nativeAudioSessionActivationEnabled = true
             instance.deactivatesAudioSessionOnStop = true
             instance.videoGravity = .resizeAspect
+            let renderer = self.pipSubtitleRenderer
+            instance.subtitleFrameOverlayProvider = { ptsSeconds, frameSize, hasCachedOverlay in
+                renderer.renderOverlay(
+                    ptsSeconds: ptsSeconds,
+                    frameSize: frameSize,
+                    hasCachedOverlay: hasCachedOverlay
+                )
+            }
             self.engine = instance
 
             if PictureInPictureSession.isSupported {
@@ -865,6 +939,7 @@ final class AetherPlayerViewController: UIViewController {
         engine.$subtitleCues
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
+                self?.syncPiPSubtitleRenderer(invalidate: true)
                 self?.refreshSubtitles()
             }
             .store(in: &cancellables)
@@ -941,9 +1016,11 @@ final class AetherPlayerViewController: UIViewController {
                 guard let self else { return }
                 switch event {
                 case .willStart:
+                    self.syncPiPSubtitleRenderer(invalidate: true)
                     SystemUI.shared.setPictureInPicturePlaceholder(self, visible: true)
                     self.publishSnapshot()
                 case .didStart:
+                    self.syncPiPSubtitleRenderer(invalidate: true)
                     NotificationCenter.default.post(name: playerPictureInPictureDidStartNotification, object: nil)
                     if !self.isEmbeddedPreviewMode {
                         PlayerPictureInPictureParking.shared.park(player: self)
@@ -973,7 +1050,7 @@ final class AetherPlayerViewController: UIViewController {
         audioUrl: String?,
         requestHeaders: [String: String],
         subtitles: [AetherPluginSubtitle],
-        lavfOptions: String
+        lavfOptions: String?
     ) {
         guard !isDestroyed, engine != nil else { return }
 
@@ -981,8 +1058,15 @@ final class AetherPlayerViewController: UIViewController {
         currentAudioUrl = audioUrl
         currentRequestHeaders = requestHeaders
         currentSubtitles = subtitles
-        if !lavfOptions.isEmpty {
+        if let lavfOptions {
             demuxerLavfOptions = lavfOptions
+        }
+
+        if let audioUrl, !audioUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            InAppLogBridge.shared.warn(
+                tag: "Aether/iOS",
+                message: "Separate external audio URL requested, but AetherEngine does not support split external audio tracks; playing primary stream audio."
+            )
         }
 
         guard let mediaURL = resolveURL(urlString) else {
@@ -995,6 +1079,8 @@ final class AetherPlayerViewController: UIViewController {
 
         loadTask?.cancel()
         seekTask?.cancel()
+        optionsReloadTask?.cancel()
+        volumeBoostTask?.cancel()
         loadGeneration &+= 1
         let generation = loadGeneration
 
@@ -1002,7 +1088,12 @@ final class AetherPlayerViewController: UIViewController {
         addedExternalTracksByUrl.removeAll()
         externalTrackIds.removeAll()
         subtitleOverlay.clear()
+        pipSubtitleRenderer.clear()
+        engine?.invalidateSubtitleFrameOverlay()
+        lastActivePlainSubtitleText = ""
         reportSubtitleTextIfChanged("")
+
+        let initialSubtitles = buildInitialExternalSubtitles(subtitles, fallbackHeaders: requestHeaders)
 
         var options = LoadOptions()
         options.httpHeaders = requestHeaders
@@ -1010,11 +1101,14 @@ final class AetherPlayerViewController: UIViewController {
         options.preferredSubtitleLanguages = preferredSubtitleLanguages
         options.autoplay = desiredPlaying
         options.prepareNativeSubtitles = true
-        options.preferredDecodePath = preferredDecodePath
+        applyVideoLoadOptions(&options)
+        lastAppliedVideoOptions = currentVideoOptionsSnapshot()
+        currentAudioShaping = buildCombinedAudioShaping()
         options.audioShaping = currentAudioShaping
-        options.externalSubtitles = buildExternalSubtitles(subtitles, fallbackHeaders: requestHeaders)
+        options.externalSubtitles = initialSubtitles.map(\.track)
 
-        if let decryption = parseClearKeyDecryption(from: lavfOptions.isEmpty ? demuxerLavfOptions : lavfOptions) {
+        let effectiveLavf = demuxerLavfOptions
+        if let decryption = parseClearKeyDecryption(from: effectiveLavf) {
             options.decryption = decryption
         }
 
@@ -1029,7 +1123,7 @@ final class AetherPlayerViewController: UIViewController {
 
         InAppLogBridge.shared.info(
             tag: "Aether/iOS",
-            message: "Loading URL via AetherEngine (subtitles=\(options.externalSubtitles.count), audioLangs=\(options.preferredAudioLanguages.joined(separator: ",")), startPos=\(startPosition.map { String(format: "%.1fs", $0) } ?? "nil"))"
+            message: "Loading URL via AetherEngine (subtitles=\(options.externalSubtitles.count), audioLangs=\(options.preferredAudioLanguages.joined(separator: ",")), lineArt=\(animeLineArtSettings.map { "\($0.mode.rawValue)/\($0.size)" } ?? "off"), startPos=\(startPosition.map { String(format: "%.1fs", $0) } ?? "nil"))"
         )
 
         loadTask = Task { @MainActor [weak self] in
@@ -1043,6 +1137,27 @@ final class AetherPlayerViewController: UIViewController {
                 guard !self.isDestroyed, self.loadGeneration == generation else { return }
                 self.hasOpenedAnySource = true
 
+                // Track engine-assigned IDs for initial external subtitles in registration order
+                // and run Hebrew RTL punctuation fixes asynchronously.
+                let engineExternalTracks = engine.subtitleTracks.filter(\.isExternal)
+                for (entry, track) in zip(initialSubtitles, engineExternalTracks) {
+                    self.addedExternalTracksByUrl[entry.raw.url] = track.id
+                    self.externalTrackIds.insert(track.id)
+                }
+                for entry in initialSubtitles {
+                    let subUrl = entry.raw.url
+                    let subHeaders = entry.raw.headers ?? requestHeaders
+                    MPVSubtitleRtlFix.prepare(url: subUrl, headers: subHeaders) { [weak self] localPath, _ in
+                        guard let localPath else { return }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                guard let self, !self.isDestroyed, self.loadGeneration == generation else { return }
+                                self.replaceExternalSubtitle(subUrl, path: localPath, preserveSelection: true)
+                            }
+                        }
+                    }
+                }
+
                 if self.currentSpeed != 1.0 {
                     engine.setRate(self.currentSpeed)
                 }
@@ -1051,6 +1166,7 @@ final class AetherPlayerViewController: UIViewController {
                 } else {
                     engine.volume = min(max(self.savedUnmutedVolume, 0.0), 1.0)
                 }
+                engine.setAudioShaping(self.buildCombinedAudioShaping())
 
                 if !self.desiredPlaying {
                     engine.pause()
@@ -1066,6 +1182,8 @@ final class AetherPlayerViewController: UIViewController {
                     self.addSubtitleUrl(pendingSubUrl)
                 }
 
+                self.syncPiPSubtitleRenderer(invalidate: true)
+                self.refreshSubtitles()
                 self.publishSnapshot()
             } catch is CancellationError {
                 // Expected when switching episodes/sources rapidly or tearing down.
@@ -1081,20 +1199,21 @@ final class AetherPlayerViewController: UIViewController {
         }
     }
 
-    private func buildExternalSubtitles(
+    private func buildInitialExternalSubtitles(
         _ subtitles: [AetherPluginSubtitle],
         fallbackHeaders: [String: String]
-    ) -> [ExternalSubtitleTrack] {
+    ) -> [(raw: AetherPluginSubtitle, track: ExternalSubtitleTrack)] {
         subtitles.compactMap { sub in
             guard let url = resolveURL(sub.url) else { return nil }
             let lang = sub.language.trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedLang = (lang.isEmpty || lang.caseInsensitiveCompare("unknown") == .orderedSame) ? nil : lang
-            return ExternalSubtitleTrack(
+            let track = ExternalSubtitleTrack(
                 url: url,
                 name: sub.name,
                 language: normalizedLang,
                 httpHeaders: sub.headers ?? (fallbackHeaders.isEmpty ? nil : fallbackHeaders)
             )
+            return (raw: sub, track: track)
         }
     }
 
@@ -1179,16 +1298,21 @@ final class AetherPlayerViewController: UIViewController {
     }
 
     func setVolume(_ volume: Float) {
-        let clamped = max(0.0, min(1.0, volume))
+        let clamped = max(0.0, min(2.0, volume))
         savedUnmutedVolume = clamped
         isMutedState = clamped <= 0.001
-        engine?.volume = clamped
+        engine?.volume = min(clamped, 1.0)
+        scheduleVolumeBoostShaping()
         publishSnapshot()
     }
 
     func setMuted(_ muted: Bool) {
         isMutedState = muted
-        engine?.volume = muted ? 0.0 : max(0.05, savedUnmutedVolume)
+        let unmuted = max(0.05, savedUnmutedVolume)
+        engine?.volume = muted ? 0.0 : min(unmuted, 1.0)
+        volumeBoostTask?.cancel()
+        volumeBoostTask = nil
+        applyCombinedAudioShaping()
         publishSnapshot()
     }
 
@@ -1264,42 +1388,223 @@ final class AetherPlayerViewController: UIViewController {
 
     // MARK: - Video Layout / Resize / Zoom / Output
 
-    func configureVideoOutput(hardwareDecoder: String) {
-        let lower = hardwareDecoder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        preferredDecodePath = (lower == "no" || lower == "sw" || lower == "software") ? .software : .automatic
+    func configureVideoOutput(_ config: VideoOutputConfig) {
+        let lowerHw = config.hardwareDecoder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        preferredDecodePath = (lowerHw == "no" || lowerHw == "sw" || lowerHw == "software") ? .software : .automatic
+        targetColorspaceHintEnabled = config.targetColorspaceHint
+        toneMappingMode = config.toneMapping.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        extendedDynamicRangeEnabled = config.extendedDynamicRange
+        motionInterpolationEnabled = config.interpolation
+
+        if !didWarnUnsupportedVideoAdjustments &&
+            (config.deband || config.brightness != 0 || config.contrast != 0 || config.saturation != 0 || config.gamma != 0) {
+            didWarnUnsupportedVideoAdjustments = true
+            InAppLogBridge.shared.warn(
+                tag: "Aether/iOS",
+                message: "AetherEngine does not expose mpv deband or brightness/contrast/saturation/gamma filters; ignoring those adjustments."
+            )
+        }
+
+        if hasOpenedAnySource && currentVideoOptionsSnapshot() != lastAppliedVideoOptions {
+            scheduleVideoOptionsReload()
+        }
+    }
+
+    func setAnimeShaderPaths(_ paths: [String]) {
+        let next = Self.mapAnimeLineArt(paths: paths)
+        let previous = animeLineArtSettings
+        guard next != previous else { return }
+        animeLineArtSettings = next
+
+        guard hasOpenedAnySource, let engine else { return }
+        if let next, previous != nil, engine.setLineArt(next) {
+            lastAppliedVideoOptions = currentVideoOptionsSnapshot()
+            InAppLogBridge.shared.info(
+                tag: "Aether/iOS",
+                message: "Switched Anime4K line-art live to \(next.mode.rawValue)/\(next.size)"
+            )
+            return
+        }
+        scheduleVideoOptionsReload()
+    }
+
+    func setMotionInterpolation(_ enabled: Bool) {
+        guard motionInterpolationEnabled != enabled else { return }
+        motionInterpolationEnabled = enabled
+        if hasOpenedAnySource && currentVideoOptionsSnapshot() != lastAppliedVideoOptions {
+            scheduleVideoOptionsReload()
+        }
+    }
+
+    private static func mapAnimeLineArt(paths: [String]) -> LineArtSettings? {
+        guard !paths.isEmpty else { return nil }
+        let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let hasRestoreM = names.contains { $0.contains("Restore_CNN_M") }
+        let hasRestoreS = names.contains { $0.contains("Restore_CNN_S") }
+        let hasSharpen = names.contains { $0.contains("Nuvio_Line_Sharpen") }
+        if hasRestoreM && (hasSharpen || hasRestoreS) {
+            return LineArtSettings(mode: .restore, size: .large)
+        }
+        if hasRestoreM {
+            return LineArtSettings(mode: .restoreSoft, size: .medium)
+        }
+        return LineArtSettings(mode: .restore, size: .small)
+    }
+
+    private func currentVideoOptionsSnapshot() -> EffectiveVideoOptions {
+        let targetPeakNits: Double?
+        let dvHandling: DolbyVisionHandling
+        let hdr10PlusHandling: HDR10PlusHandling
+        if !extendedDynamicRangeEnabled {
+            dvHandling = .baseLayerOnly
+            hdr10PlusHandling = .strip
+            targetPeakNits = 100.0
+        } else if !toneMappingMode.isEmpty && toneMappingMode != "auto" {
+            dvHandling = .automatic
+            hdr10PlusHandling = .keep
+            targetPeakNits = 600.0
+        } else {
+            dvHandling = .automatic
+            hdr10PlusHandling = .keep
+            targetPeakNits = nil
+        }
+
+        return EffectiveVideoOptions(
+            preferredDecodePath: preferredDecodePath,
+            matchContentEnabled: extendedDynamicRangeEnabled && targetColorspaceHintEnabled,
+            dolbyVisionHandling: dvHandling,
+            hdr10PlusHandling: hdr10PlusHandling,
+            targetPeakNits: targetPeakNits,
+            upscalesVideo: animeLineArtSettings != nil,
+            lineArt: animeLineArtSettings,
+            deinterlaceFieldRate: motionInterpolationEnabled ? .field : .frame,
+            deinterlaceDecomb: motionInterpolationEnabled
+        )
+    }
+
+    private func applyVideoLoadOptions(_ options: inout LoadOptions) {
+        let effective = currentVideoOptionsSnapshot()
+        options.preferredDecodePath = effective.preferredDecodePath
+        options.matchContentEnabled = effective.matchContentEnabled
+        options.dolbyVisionHandling = effective.dolbyVisionHandling
+        options.hdr10PlusHandling = effective.hdr10PlusHandling
+        options.videoProcessing = effective.targetPeakNits.map { VideoProcessingOptions(targetPeakNits: $0) }
+        if let lineArt = effective.lineArt {
+            options.upscalesLowResolutionVideo = true
+            options.upscalesFullHDVideo = true
+            options.upscaleScaler = .lineArt
+            options.lineArt = lineArt
+        } else {
+            options.upscalesLowResolutionVideo = false
+            options.upscalesFullHDVideo = false
+            options.upscaleScaler = .automatic
+        }
+        options.deinterlaceMode = .auto
+        options.deinterlaceFieldRate = effective.deinterlaceFieldRate
+        options.deinterlaceDecomb = effective.deinterlaceDecomb
+    }
+
+    private func scheduleVideoOptionsReload() {
+        guard hasOpenedAnySource, !isDestroyed, let engine else { return }
+        let targetSnapshot = currentVideoOptionsSnapshot()
+        let generation = loadGeneration
+        optionsReloadTask?.cancel()
+        optionsReloadTask = Task { @MainActor [weak self] in
+            guard let self, !self.isDestroyed, self.loadGeneration == generation else { return }
+            do {
+                _ = try await engine.reloadAtCurrentPosition { proposed in
+                    self.applyVideoLoadOptions(&proposed)
+                }
+                guard !self.isDestroyed, self.loadGeneration == generation else { return }
+                self.lastAppliedVideoOptions = targetSnapshot
+                self.syncPiPSubtitleRenderer(invalidate: true)
+                self.refreshSubtitles()
+                self.publishSnapshot()
+            } catch is CancellationError {
+                // Superseded by another option change or teardown.
+            } catch {
+                guard !self.isDestroyed, self.loadGeneration == generation else { return }
+                InAppLogBridge.shared.warn(
+                    tag: "Aether/iOS",
+                    message: "In-place reload for video options failed (\(error.localizedDescription)); reloading stream."
+                )
+                self.retryPlayback()
+            }
+        }
     }
 
     func setNightMode(enabled: Bool, filter: String) {
-        let shaping: AudioShaping
-        if !enabled {
-            shaping = AudioShaping()
-        } else if filter.contains("makeup=2.0") {
-            shaping = AudioShaping(
+        nightModeEnabled = enabled
+        nightModeFilter = filter
+        volumeBoostTask?.cancel()
+        volumeBoostTask = nil
+        applyCombinedAudioShaping()
+    }
+
+    private func buildCombinedAudioShaping() -> AudioShaping {
+        let effectiveVolume = isMutedState ? 0.0 : savedUnmutedVolume
+        let boostDB: Double = effectiveVolume > 1.01
+            ? min(12.0, 20.0 * log10(Double(effectiveVolume)))
+            : 0.0
+
+        if nightModeEnabled {
+            let threshold: Double
+            let ratio: Double
+            let baseMakeup: Double
+            if nightModeFilter.contains("makeup=2.0") {
+                threshold = -24; ratio = 3; baseMakeup = 6
+            } else if nightModeFilter.contains("makeup=5.62") {
+                threshold = -34; ratio = 6; baseMakeup = 15
+            } else {
+                threshold = -30; ratio = 4; baseMakeup = 10
+            }
+            return AudioShaping(
                 compressor: .init(
-                    thresholdDB: -24,
-                    ratio: 3,
-                    makeupGainDB: 6,
+                    thresholdDB: threshold,
+                    ratio: ratio,
+                    makeupGainDB: min(24.0, baseMakeup + boostDB),
                     attackMilliseconds: 5,
                     releaseMilliseconds: 250,
                     kneeDB: 6
                 )
             )
-        } else if filter.contains("makeup=5.62") {
-            shaping = AudioShaping(
+        } else if boostDB > 0.05 {
+            return AudioShaping(
                 compressor: .init(
-                    thresholdDB: -34,
-                    ratio: 6,
-                    makeupGainDB: 15,
+                    thresholdDB: -1,
+                    ratio: 2,
+                    makeupGainDB: boostDB,
                     attackMilliseconds: 5,
-                    releaseMilliseconds: 250,
+                    releaseMilliseconds: 200,
                     kneeDB: 6
                 )
             )
         } else {
-            shaping = AudioShaping(compressor: .night)
+            // Keep shaping completely inactive so E-AC-3 Dolby Atmos bitstream passthrough is preserved.
+            return AudioShaping()
         }
+    }
+
+    private func applyCombinedAudioShaping() {
+        let shaping = buildCombinedAudioShaping()
+        guard shaping != currentAudioShaping else { return }
         currentAudioShaping = shaping
         engine?.setAudioShaping(shaping)
+    }
+
+    private func scheduleVolumeBoostShaping() {
+        let next = buildCombinedAudioShaping()
+        guard next != currentAudioShaping else {
+            volumeBoostTask?.cancel()
+            volumeBoostTask = nil
+            return
+        }
+        volumeBoostTask?.cancel()
+        volumeBoostTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard let self, !Task.isCancelled, !self.isDestroyed else { return }
+            self.applyCombinedAudioShaping()
+        }
     }
 
     func setEmbeddedPreviewMode(_ enabled: Bool) {
@@ -1310,7 +1615,9 @@ final class AetherPlayerViewController: UIViewController {
     func setResize(_ mode: Int) {
         currentResizeMode = mode
         switch mode {
-        case 1, 2:
+        case 1:
+            engine?.videoGravity = .resize
+        case 2:
             engine?.videoGravity = .resizeAspectFill
         default:
             engine?.videoGravity = .resizeAspect
@@ -1351,6 +1658,65 @@ final class AetherPlayerViewController: UIViewController {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         preferredAudioLanguages = cleaned.isEmpty ? ["en", "de"] : cleaned
+
+        guard hasOpenedAnySource, let engine, !engine.audioTracks.isEmpty else { return }
+        if let matched = matchPreferredAudioTrack(in: engine.audioTracks, preferred: preferredAudioLanguages),
+           matched.id != engine.activeAudioTrackIndex {
+            selectAudio(matched.id)
+        }
+    }
+
+    private func matchPreferredAudioTrack(in tracks: [TrackInfo], preferred: [String]) -> TrackInfo? {
+        for rawLang in preferred {
+            guard let target = canonicalLanguageCode(rawLang) else { continue }
+            if let primary = tracks.first(where: {
+                canonicalLanguageCode($0.language) == target && !$0.isCommentary && !$0.isVisualImpaired
+            }) {
+                return primary
+            }
+            if let any = tracks.first(where: { canonicalLanguageCode($0.language) == target }) {
+                return any
+            }
+        }
+        return nil
+    }
+
+    private func canonicalLanguageCode(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !value.isEmpty,
+              !["und", "mul", "zxx", "mis", "unknown"].contains(value) else {
+            return nil
+        }
+        let primary = value.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? value
+        switch primary {
+        case "en", "eng": return "en"
+        case "de", "deu", "ger": return "de"
+        case "es", "spa": return "es"
+        case "fr", "fra", "fre": return "fr"
+        case "ja", "jpn": return "ja"
+        case "ko", "kor": return "ko"
+        case "zh", "zho", "chi": return "zh"
+        case "it", "ita": return "it"
+        case "pt", "por": return "pt"
+        case "ru", "rus": return "ru"
+        case "ar", "ara": return "ar"
+        case "hi", "hin": return "hi"
+        case "tr", "tur": return "tr"
+        case "pl", "pol": return "pl"
+        case "nl", "nld", "dut": return "nl"
+        case "he", "heb", "iw": return "he"
+        case "uk", "ukr": return "uk"
+        case "sv", "swe": return "sv"
+        case "da", "dan": return "da"
+        case "no", "nor", "nb", "nn": return "no"
+        case "fi", "fin": return "fi"
+        case "cs", "ces", "cze": return "cs"
+        case "el", "ell", "gre": return "el"
+        case "th", "tha": return "th"
+        case "vi", "vie": return "vi"
+        case "id", "ind", "in": return "id"
+        default: return primary
+        }
     }
 
     func selectAudio(_ trackId: Int) {
@@ -1365,11 +1731,15 @@ final class AetherPlayerViewController: UIViewController {
         if trackId < 0 {
             engine.clearSubtitle()
             subtitleOverlay.clear()
+            pipSubtitleRenderer.clear()
+            engine.invalidateSubtitleFrameOverlay()
+            lastActivePlainSubtitleText = ""
             reportSubtitleTextIfChanged("")
         } else {
             engine.selectSubtitleTrack(index: trackId)
         }
         tracksGeneration &+= 1
+        syncPiPSubtitleRenderer(invalidate: true)
         refreshSubtitles()
         publishSnapshot()
     }
@@ -1385,6 +1755,8 @@ final class AetherPlayerViewController: UIViewController {
         if let existingId = addedExternalTracksByUrl[urlString] {
             engine.selectSubtitleTrack(index: existingId)
             tracksGeneration &+= 1
+            syncPiPSubtitleRenderer(invalidate: true)
+            refreshSubtitles()
             publishSnapshot()
             return
         }
@@ -1401,24 +1773,34 @@ final class AetherPlayerViewController: UIViewController {
         externalTrackIds.insert(added.id)
         engine.selectSubtitleTrack(index: added.id)
         tracksGeneration &+= 1
+        syncPiPSubtitleRenderer(invalidate: true)
+        refreshSubtitles()
         publishSnapshot()
 
         // Run Hebrew RTL punctuation fix asynchronously for remote SRT/VTT files.
+        let generation = loadGeneration
         MPVSubtitleRtlFix.prepare(url: urlString, headers: currentRequestHeaders) { [weak self] localPath, _ in
             guard let localPath else { return }
             DispatchQueue.main.async {
-                self?.replaceExternalSubtitle(urlString, path: localPath)
+                MainActor.assumeIsolated {
+                    guard let self, !self.isDestroyed, self.loadGeneration == generation else { return }
+                    self.replaceExternalSubtitle(urlString, path: localPath, preserveSelection: true)
+                }
             }
         }
     }
 
-    func replaceExternalSubtitle(_ replacedUrl: String, path: String) {
+    func replaceExternalSubtitle(_ replacedUrl: String, path: String, preserveSelection: Bool = false) {
         guard let engine, !isDestroyed else { return }
         let fileURL = URL(fileURLWithPath: path)
         var preservedName: String? = MPVSubtitleRtlFix.displayName(for: replacedUrl)
         var preservedLang: String? = nil
+        var wasSelected = !preserveSelection
 
         if let oldId = addedExternalTracksByUrl[replacedUrl] {
+            if engine.activeSubtitleTrackIndex == oldId {
+                wasSelected = true
+            }
             if let existing = engine.subtitleTracks.first(where: { $0.id == oldId }) {
                 preservedName = existing.name
                 preservedLang = existing.language
@@ -1436,8 +1818,12 @@ final class AetherPlayerViewController: UIViewController {
         let added = engine.addExternalSubtitleTrack(replacement)
         addedExternalTracksByUrl[replacedUrl] = added.id
         externalTrackIds.insert(added.id)
-        engine.selectSubtitleTrack(index: added.id)
+        if wasSelected {
+            engine.selectSubtitleTrack(index: added.id)
+        }
         tracksGeneration &+= 1
+        syncPiPSubtitleRenderer(invalidate: true)
+        refreshSubtitles()
         publishSnapshot()
     }
 
@@ -1451,6 +1837,9 @@ final class AetherPlayerViewController: UIViewController {
         addedExternalTracksByUrl.removeAll()
         engine.clearSubtitle()
         subtitleOverlay.clear()
+        pipSubtitleRenderer.clear()
+        engine.invalidateSubtitleFrameOverlay()
+        lastActivePlainSubtitleText = ""
         reportSubtitleTextIfChanged("")
         tracksGeneration &+= 1
         publishSnapshot()
@@ -1467,6 +1856,8 @@ final class AetherPlayerViewController: UIViewController {
         let seconds = Double(delayMs) / 1000.0
         subtitleDelaySeconds = seconds
         engine?.maximumSubtitleOffsetSeconds = max(15.0, abs(seconds) + 5.0)
+        engine?.setSoftwareSubtitleDelay(seconds)
+        syncPiPSubtitleRenderer(invalidate: true)
         refreshSubtitles()
         publishSnapshot()
     }
@@ -1480,7 +1871,10 @@ final class AetherPlayerViewController: UIViewController {
         fontSize: Float,
         subPos: Int,
         stripSdh: Bool,
-        styledOverlay: Bool
+        styledOverlay: Bool,
+        outlineBlur: Int,
+        customizeAss: Bool,
+        assScale: Double
     ) {
         let style = AetherSubtitleStyle(
             textColor: AetherSubtitleStyle.parseColor(textColor, fallback: .white),
@@ -1491,28 +1885,66 @@ final class AetherPlayerViewController: UIViewController {
             fontSize: CGFloat(max(18, fontSize)),
             subPos: subPos,
             stripSdh: stripSdh,
-            styledOverlay: styledOverlay
+            styledOverlay: styledOverlay,
+            outlineBlur: max(0, outlineBlur),
+            customizeAss: customizeAss,
+            assScale: assScale,
+            isAssTrack: false
         )
         currentSubtitleStyle = style
-        subtitleOverlay.applyStyle(style)
+        syncPiPSubtitleRenderer(invalidate: true)
         refreshSubtitles()
         publishSnapshot()
     }
 
+    private func effectiveSubtitleStyle(for engine: AetherEngine) -> (style: AetherSubtitleStyle, assOverride: String) {
+        let selectedCodec = engine.subtitleTracks.first(where: { $0.id == engine.activeSubtitleTrackIndex })?.codec ?? ""
+        let assOverride = SubtitleRendering.shared.assOverride(
+            codec: selectedCodec,
+            customizeAss: currentSubtitleStyle.customizeAss,
+            assScale: currentSubtitleStyle.assScale
+        )
+        let styled = currentSubtitleStyle.styledOverlay
+            && SubtitleRendering.shared.supportsTextOverlay(codec: selectedCodec)
+        let isAss = selectedCodec.caseInsensitiveCompare("ass") == .orderedSame
+            || selectedCodec.caseInsensitiveCompare("ssa") == .orderedSame
+        var effective = currentSubtitleStyle
+        effective.styledOverlay = styled
+        effective.isAssTrack = isAss
+        return (effective, assOverride)
+    }
+
+    private func syncPiPSubtitleRenderer(invalidate: Bool) {
+        guard let engine else { return }
+        let (effective, _) = effectiveSubtitleStyle(for: engine)
+        pipSubtitleRenderer.updateState(
+            cues: engine.subtitleCues,
+            style: effective,
+            delaySeconds: subtitleDelaySeconds
+        )
+        if invalidate {
+            engine.invalidateSubtitleFrameOverlay()
+        }
+    }
+
     private func refreshSubtitles() {
         guard let engine else { return }
+        let (effective, assOverride) = effectiveSubtitleStyle(for: engine)
+        lastReportedAssOverride = assOverride
+        subtitleOverlay.applyStyle(effective)
         let videoSize = CGSize(
             width: CGFloat(max(0, engine.sourceVideoWidth)),
             height: CGFloat(max(0, engine.sourceVideoHeight))
         )
-        let activeText = subtitleOverlay.update(
+        let update = subtitleOverlay.update(
             cues: engine.subtitleCues,
             currentTime: engine.clock.sourceTime,
             delaySeconds: subtitleDelaySeconds,
             videoSize: videoSize,
             videoGravity: engine.videoGravity
         )
-        reportSubtitleTextIfChanged(currentSubtitleStyle.styledOverlay ? activeText : "")
+        lastActivePlainSubtitleText = update.plainText
+        reportSubtitleTextIfChanged(effective.styledOverlay ? update.assText : "")
     }
 
     private func reportSubtitleTextIfChanged(_ text: String) {
@@ -1681,8 +2113,11 @@ final class AetherPlayerViewController: UIViewController {
         case .dolbyVision:
             hdrFormat = "dolby_vision"
             gamma = "pq"
-        case .hdr10, .hdr10Plus:
+        case .hdr10:
             hdrFormat = "hdr"
+            gamma = "pq"
+        case .hdr10Plus:
+            hdrFormat = "hdr10_plus"
             gamma = "pq"
         case .hlg:
             hdrFormat = "hlg"
@@ -1788,9 +2223,14 @@ final class AetherPlayerViewController: UIViewController {
         props["time-pos"] = "\(engine.clock.currentTime)"
         props["duration"] = "\(engine.duration)"
         props["sid"] = engine.activeSubtitleTrackIndex.map { "\($0)" } ?? "no"
-        props["sub-text"] = lastReportedSubtitleText
-        props["sub-visibility"] = currentSubtitleStyle.styledOverlay ? "no" : "yes"
+        props["sub-text"] = lastActivePlainSubtitleText
+        let selectedCodec = selectedSub?.codec ?? ""
+        let styledOverlayActive = currentSubtitleStyle.styledOverlay
+            && SubtitleRendering.shared.supportsTextOverlay(codec: selectedCodec)
+        props["sub-visibility"] = styledOverlayActive ? "no" : "yes"
         props["sub-outline-size"] = "\(currentSubtitleStyle.outlineSize)"
+        props["sub-blur"] = "\(currentSubtitleStyle.outlineBlur)"
+        props["sub-ass-override"] = lastReportedAssOverride
         if let sub = selectedSub {
             props["current-tracks/sub/codec"] = sub.codec
         }
@@ -1818,18 +2258,80 @@ final class AetherPlayerViewController: UIViewController {
 
     private func parseClearKeyDecryption(from lavfOptions: String) -> ClearKeyDecryption? {
         guard !lavfOptions.isEmpty else { return nil }
-        for part in lavfOptions.split(separator: ",") {
-            let pair = part.split(separator: "=", maxSplits: 1)
-            guard pair.count == 2 else { continue }
-            let keyName = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            if keyName == "decryption_key" || keyName == "cenc_decryption_key" {
-                let hex = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                if let keyData = dataFromHex(hex), keyData.count == 16 {
-                    return ClearKeyDecryption(defaultKey: keyData)
+        let entries = parseMpvLavfOptionEntries(lavfOptions)
+        var defaultKey: Data?
+        var keysByKeyID: [Data: Data] = [:]
+
+        for (keyName, rawValue) in entries {
+            switch keyName {
+            case "decryption_key", "cenc_decryption_key":
+                if let keyData = dataFromHex(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   keyData.count == 16 {
+                    defaultKey = keyData
                 }
+            case "decryption_keys", "cenc_decryption_keys":
+                let unescaped = rawValue
+                    .replacingOccurrences(of: "\\=", with: "=")
+                    .replacingOccurrences(of: "\\:", with: ":")
+                for item in unescaped.split(separator: ":") {
+                    let pair = item.split(separator: "=", maxSplits: 1)
+                    guard pair.count == 2 else { continue }
+                    let kidHex = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let keyHex = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let kidData = dataFromHex(kidHex), kidData.count == 16,
+                       let keyData = dataFromHex(keyHex), keyData.count == 16 {
+                        keysByKeyID[kidData] = keyData
+                    }
+                }
+            default:
+                break
             }
         }
-        return nil
+
+        guard defaultKey != nil || !keysByKeyID.isEmpty else { return nil }
+        return ClearKeyDecryption(defaultKey: defaultKey, keysByKeyID: keysByKeyID)
+    }
+
+    /// Parses comma-separated `key=value` entries supporting mpv's `%N%` length-prefixed quoting.
+    private func parseMpvLavfOptionEntries(_ raw: String) -> [(String, String)] {
+        var result: [(String, String)] = []
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            while index < raw.endIndex && (raw[index] == "," || raw[index].isWhitespace) {
+                index = raw.index(after: index)
+            }
+            guard index < raw.endIndex else { break }
+            guard let eq = raw[index...].firstIndex(of: "=") else { break }
+            let key = raw[index..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            index = raw.index(after: eq)
+
+            let value: String
+            if index < raw.endIndex, raw[index] == "%" {
+                let lenStart = raw.index(after: index)
+                if let lenEnd = raw[lenStart...].firstIndex(of: "%"),
+                   let length = Int(raw[lenStart..<lenEnd]), length >= 0 {
+                    let valStart = raw.index(after: lenEnd)
+                    let valEnd = raw.index(valStart, offsetBy: length, limitedBy: raw.endIndex) ?? raw.endIndex
+                    value = String(raw[valStart..<valEnd])
+                    index = valEnd
+                } else {
+                    let comma = raw[index...].firstIndex(of: ",") ?? raw.endIndex
+                    value = String(raw[index..<comma])
+                    index = comma
+                }
+            } else {
+                let comma = raw[index...].firstIndex(of: ",") ?? raw.endIndex
+                value = String(raw[index..<comma])
+                index = comma
+            }
+            if !key.isEmpty {
+                result.append((key, value))
+            }
+            if index < raw.endIndex && raw[index] == "," {
+                index = raw.index(after: index)
+            }
+        }
+        return result
     }
 
     private func dataFromHex(_ hex: String) -> Data? {
@@ -1856,15 +2358,22 @@ final class AetherPlayerViewController: UIViewController {
         loadTask = nil
         seekTask?.cancel()
         seekTask = nil
+        optionsReloadTask?.cancel()
+        optionsReloadTask = nil
+        volumeBoostTask?.cancel()
+        volumeBoostTask = nil
         cancellables.removeAll()
 
         pipSession?.stop()
         pipSession = nil
         nowPlayingController.invalidate()
         subtitleOverlay.clear()
+        pipSubtitleRenderer.clear()
+        lastActivePlainSubtitleText = ""
         reportSubtitleTextIfChanged("")
 
         if let engine {
+            engine.subtitleFrameOverlayProvider = nil
             engine.unbind(view: playerView)
             engine.stop(resetDisplayCriteria: true, finalTeardown: true)
         }
