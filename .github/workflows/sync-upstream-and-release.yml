@@ -214,7 +214,7 @@ jobs:
     needs: sync
     if: needs.sync.outputs.needs_build == 'true'
     runs-on: xcode-27
-    timeout-minutes: ${{ inputs.configuration == 'Debug' && 30 || 180 }}
+    timeout-minutes: ${{ inputs.configuration == 'Debug' && 45 || 180 }}
     env:
       GH_TOKEN: ${{ github.token }}
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
