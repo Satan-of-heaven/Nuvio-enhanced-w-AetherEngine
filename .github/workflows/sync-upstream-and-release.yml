@@ -1,0 +1,620 @@
+name: Sync Upstream and Release
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Force IPA build and release even if version/build is already published
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: Check upstream and version without pushing or building
+        required: false
+        type: boolean
+        default: false
+      configuration:
+        description: Build configuration
+        required: false
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+      disable_phases:
+        description: "iOS Release: Kotlin/Native phases to skip."
+        required: false
+        type: choice
+        default: skip-both
+        options:
+          - full
+          - skip-static-init
+          - skip-devirtualization
+          - skip-both
+
+permissions:
+  contents: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: sync-upstream-and-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream enhanced branch
+    runs-on: ubuntu-latest
+    outputs:
+      needs_build: ${{ steps.check.outputs.needs_build }}
+      tag: ${{ steps.check.outputs.tag }}
+      build_version: ${{ steps.check.outputs.build_version }}
+      synced_sha: ${{ steps.check.outputs.synced_sha }}
+      conflict: ${{ steps.merge.outputs.conflict }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_BRANCH: enhanced
+      UPSTREAM_URL: https://github.com/luqmanfadlli/NuvioMobile-Enhanced.git
+      FORCE_BUILD: ${{ inputs.force_build && 'true' || 'false' }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+
+    steps:
+      - name: Check out fork branch
+        uses: actions/checkout@v6
+        with:
+          ref: enhanced
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "${UPSTREAM_URL}" 2>/dev/null || git remote set-url upstream "${UPSTREAM_URL}"
+          git fetch --no-tags upstream "${RELEASE_BRANCH}"
+
+          upstream_sha="$(git rev-parse "upstream/${RELEASE_BRANCH}")"
+          upstream_short="$(git rev-parse --short "upstream/${RELEASE_BRANCH}")"
+          echo "upstream_sha=${upstream_sha}" >> "${GITHUB_OUTPUT}"
+          echo "upstream_short=${upstream_short}" >> "${GITHUB_OUTPUT}"
+
+          if git merge-base --is-ancestor "upstream/${RELEASE_BRANCH}" HEAD; then
+            echo "Already up to date with upstream/${RELEASE_BRANCH} (${upstream_short})."
+            echo "merged=false" >> "${GITHUB_OUTPUT}"
+            echo "conflict=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "DRY RUN: upstream/${RELEASE_BRANCH} has new commits up to ${upstream_short}."
+            git log --oneline "HEAD..upstream/${RELEASE_BRANCH}" | head -n 30
+            echo "merged=false" >> "${GITHUB_OUTPUT}"
+            echo "conflict=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Merging upstream/${RELEASE_BRANCH} (${upstream_short})..."
+          git merge --no-commit --no-ff "upstream/${RELEASE_BRANCH}" || true
+
+          # GITHUB_TOKEN cannot push changes under .github/workflows/. Always preserve fork workflows.
+          git checkout HEAD -- .github/workflows
+          git diff --cached --name-only --diff-filter=A -- .github/workflows/ | xargs -r git rm -f -- || true
+
+          # Always keep fork-owned identity, store feeds, and build script intact.
+          for path in store.json store-beta.json iosApp/Configuration/Config.xcconfig scripts/build-ios-ipa.sh; do
+            if git ls-files -u -- "${path}" | grep -q . || ! git diff --quiet HEAD -- "${path}"; then
+              git checkout HEAD -- "${path}"
+            fi
+          done
+
+          # Prefer upstream Version.xcconfig on conflict so upstream version/build bumps flow through.
+          if git ls-files -u -- iosApp/Configuration/Version.xcconfig | grep -q .; then
+            git checkout --theirs -- iosApp/Configuration/Version.xcconfig
+            git add iosApp/Configuration/Version.xcconfig
+          fi
+
+          unmerged="$(git ls-files -u | awk '{print $4}' | sort -u || true)"
+          if [[ -n "${unmerged}" ]]; then
+            echo "Merge conflict detected in:"
+            echo "${unmerged}"
+            commits="$(git log --oneline "HEAD..upstream/${RELEASE_BRANCH}" | head -n 25 || true)"
+            git merge --abort || true
+
+            issue_title="[Auto-Sync] Merge conflict syncing upstream ${upstream_short}"
+            issue_body="$(cat <<EOF
+          Automated upstream sync encountered merge conflicts merging \`luqmanfadlli/NuvioMobile-Enhanced@${upstream_short}\` (\`${upstream_sha}\`) into \`${RELEASE_BRANCH}\`.
+
+          ### Conflicting files
+          \`\`\`
+          ${unmerged}
+          \`\`\`
+
+          ### Pending upstream commits (up to 25)
+          \`\`\`
+          ${commits}
+          \`\`\`
+
+          Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+            )"
+
+            existing_num="$(gh issue list --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --state open --json number,title --jq "map(select(.title | startswith(\"[Auto-Sync] Merge conflict\"))) | .[0].number // empty")"
+            if [[ -n "${existing_num}" ]]; then
+              gh issue edit "${existing_num}" --repo "${GITHUB_REPOSITORY}" --title "${issue_title}" --body "${issue_body}"
+              echo "Updated existing issue #${existing_num}."
+            else
+              gh issue create --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --title "${issue_title}" --body "${issue_body}"
+            fi
+            echo "merged=false" >> "${GITHUB_OUTPUT}"
+            echo "conflict=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Ensure staged diff is non-empty before committing.
+          if git diff --cached --quiet; then
+            echo "No effective changes after preserving fork files; recording merge commit."
+            git commit --allow-empty -m "chore(sync): merge upstream luqmanfadlli/NuvioMobile-Enhanced@${upstream_short}"
+          else
+            git commit -m "chore(sync): merge upstream luqmanfadlli/NuvioMobile-Enhanced@${upstream_short}"
+          fi
+          git push origin "HEAD:${RELEASE_BRANCH}"
+          echo "merged=true" >> "${GITHUB_OUTPUT}"
+          echo "conflict=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Check if release build is needed
+        id: check
+        env:
+          MERGE_CONFLICT: ${{ steps.merge.outputs.conflict }}
+        run: |
+          if [[ "${MERGE_CONFLICT}" == "true" ]]; then
+            echo "needs_build=false" >> "${GITHUB_OUTPUT}"
+            echo "tag=" >> "${GITHUB_OUTPUT}"
+            echo "build_version=" >> "${GITHUB_OUTPUT}"
+            echo "synced_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          version_file="iosApp/Configuration/Version.xcconfig"
+          tag="$(sed -nE 's/^[[:space:]]*MARKETING_VERSION[[:space:]]*=[[:space:]]*([^[:space:]#]+).*$/\1/p' "${version_file}" | head -n 1)"
+          build_version="$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION[[:space:]]*=[[:space:]]*([^[:space:]#]+).*$/\1/p' "${version_file}" | head -n 1)"
+          head_sha="$(git rev-parse HEAD)"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "build_version=${build_version}" >> "${GITHUB_OUTPUT}"
+          echo "synced_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
+
+          if [[ -z "${tag}" || -z "${build_version}" ]]; then
+            echo "::error::Could not parse MARKETING_VERSION/CURRENT_PROJECT_VERSION from ${version_file}"
+            exit 1
+          fi
+
+          release_exists="false"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            release_exists="true"
+          fi
+
+          store_has_exact="$(jq -r --arg v "${tag%-beta}" --arg b "${build_version}" '
+            [.apps[]? | select(.bundleIdentifier == "com.nuvio.aether") | .versions[]? | select(.version == $v and .buildVersion == $b)] | length > 0
+          ' store.json 2>/dev/null || echo "false")"
+
+          echo "tag=${tag} build=${build_version} release_exists=${release_exists} store_has_exact=${store_has_exact} force=${FORCE_BUILD} dry_run=${DRY_RUN}"
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "needs_build=false" >> "${GITHUB_OUTPUT}"
+          elif [[ "${FORCE_BUILD}" == "true" || "${release_exists}" != "true" || "${store_has_exact}" != "true" ]]; then
+            echo "needs_build=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "needs_build=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  build:
+    name: Build unsigned full ${{ inputs.configuration || 'Release' }} IPA
+    needs: sync
+    if: needs.sync.outputs.needs_build == 'true'
+    runs-on: xcode-27
+    timeout-minutes: ${{ inputs.configuration == 'Debug' && 30 || 180 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      GRADLE_OPTS: -Dfile.encoding=UTF-8
+      IOS_CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      NUVIO_IOS_PHASE_PROFILE: ${{ inputs.disable_phases || 'skip-both' }}
+      KOTLIN_DAEMON_JVMARGS: -Xmx1024M
+      NUVIO_GRADLE_JVMARGS: -Xmx2048M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M -XX:+UseG1GC
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx9216M -XX:+UseG1GC
+      RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+      CONTRIBUTIONS_URL: https://api.github.com/repos/luqmanfadlli/NuvioMobile-Enhanced/contributors?per_page=100
+      SYNC_TAG: ${{ needs.sync.outputs.tag }}
+      SYNC_BUILD_VERSION: ${{ needs.sync.outputs.build_version }}
+      SYNC_SHA: ${{ needs.sync.outputs.synced_sha }}
+
+    steps:
+      - name: Check out synced enhanced branch
+        uses: actions/checkout@v6
+        with:
+          ref: enhanced
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Cache Kotlin Native
+        uses: actions/cache@v5
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify Apple toolchain
+        run: |
+          if [[ ! -d "${DEVELOPER_DIR}" ]]; then
+            detected="$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "${detected}" ]]; then
+              echo "DEVELOPER_DIR=${detected}" >> "${GITHUB_ENV}"
+              export DEVELOPER_DIR="${detected}"
+            fi
+          fi
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Configure runtime properties
+        if: env.RELEASE_PROPERTIES_BASE64 != ''
+        run: |
+          printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
+          sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+          if [[ -n "${CONTRIBUTIONS_URL}" ]]; then
+            printf 'CONTRIBUTIONS_URL=%s\n' "${CONTRIBUTIONS_URL}" >> local.properties
+          fi
+
+      - name: Constrain Gradle memory for the hosted runner
+        run: |
+          gradle_user_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
+          mkdir -p "${gradle_user_home}"
+          {
+            echo "org.gradle.jvmargs=${NUVIO_GRADLE_JVMARGS}"
+            echo "kotlin.daemon.jvmargs=${KOTLIN_DAEMON_JVMARGS}"
+            echo "kotlin.native.jvmArgs=${NUVIO_KOTLIN_NATIVE_JVMARGS}"
+            echo "org.gradle.parallel=false"
+            echo "org.gradle.workers.max=1"
+            echo "kotlin.native.disableCompilerDaemon=true"
+            case "${NUVIO_IOS_PHASE_PROFILE:-skip-both}" in
+              full) NUVIO_IOS_DISABLE_PHASES="" ;;
+              skip-static-init) NUVIO_IOS_DISABLE_PHASES="RemoveRedundantCallsToStaticInitializersPhase" ;;
+              skip-devirtualization) NUVIO_IOS_DISABLE_PHASES="DevirtualizationAnalysis,Devirtualization" ;;
+              *) NUVIO_IOS_DISABLE_PHASES="DevirtualizationAnalysis,Devirtualization,RemoveRedundantCallsToStaticInitializersPhase" ;;
+            esac
+            if [ -n "${NUVIO_IOS_DISABLE_PHASES}" ]; then
+              echo "nuvio.ios.releaseDisablePhases=${NUVIO_IOS_DISABLE_PHASES}"
+            fi
+          } >> "${gradle_user_home}/gradle.properties"
+
+      - name: Prepare iOS dependencies
+        run: ./scripts/prepare-ios-dependencies.sh
+
+      - name: Build unsigned full IPA
+        run: |
+          (
+            while sleep 60; do
+              echo "::group::Build resources $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+              uptime
+              vm_stat
+              ps -Ao pid,etime,%cpu,rss,command -r | head -n 12 || true
+              echo "::endgroup::"
+            done
+          ) &
+          monitor_pid=$!
+          trap 'kill "${monitor_pid}" 2>/dev/null || true' EXIT
+          ./scripts/build-ios-ipa.sh
+
+      - name: Upload built IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuvio-aether-${{ inputs.configuration || 'Release' }}-ipa-${{ needs.sync.outputs.synced_sha }}
+          path: build/ios-ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Open auto-sync-needed issue on build failure
+        if: failure()
+        run: |
+          short_sha="${SYNC_SHA:0:8}"
+          issue_title="[Auto-Sync] iOS build failed for ${SYNC_TAG} (${SYNC_BUILD_VERSION}) @ ${short_sha}"
+          issue_body="$(cat <<EOF
+          Automated upstream sync build failed on \`enhanced\` at commit \`${SYNC_SHA}\`.
+
+          - **Tag:** \`${SYNC_TAG}\`
+          - **Build:** \`${SYNC_BUILD_VERSION}\`
+          - **Configuration:** \`${IOS_CONFIGURATION}\`
+          - **Run ID:** \`${GITHUB_RUN_ID}\`
+          - **Run URL:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          Inspect job annotations via:
+          \`gh api repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs\`
+          \`gh api repos/${GITHUB_REPOSITORY}/check-runs/<job_id>/annotations\`
+          EOF
+          )"
+          existing_num="$(gh issue list --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --state open --json number,title --jq "map(select(.title | startswith(\"[Auto-Sync] iOS build failed\"))) | .[0].number // empty")"
+          if [[ -n "${existing_num}" ]]; then
+            gh issue edit "${existing_num}" --repo "${GITHUB_REPOSITORY}" --title "${issue_title}" --body "${issue_body}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --title "${issue_title}" --body "${issue_body}"
+          fi
+
+  publish:
+    name: Verify IPA, publish release, and update store.json
+    needs: [sync, build]
+    if: needs.sync.outputs.needs_build == 'true' && needs.build.result == 'success' && (inputs.configuration || 'Release') == 'Release'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      RELEASE_TITLE: Nuvio Aether ${{ needs.sync.outputs.tag }}
+      RELEASE_BRANCH: enhanced
+      SOURCE_FILE: store.json
+
+    steps:
+      - name: Check out synced enhanced branch
+        uses: actions/checkout@v6
+        with:
+          ref: enhanced
+          fetch-depth: 0
+
+      - name: Download IPA artifact
+        run: |
+          mkdir -p artifact-out
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --dir artifact-out
+          ipa_file="$(find artifact-out -type f -name '*.ipa' | head -n 1)"
+          if [[ -z "${ipa_file}" ]]; then
+            echo "No .ipa file found in artifact from run ${RUN_ID}." >&2
+            exit 1
+          fi
+          echo "IPA_FILE=${ipa_file}" >> "${GITHUB_ENV}"
+          echo "IPA_NAME=$(basename "${ipa_file}")" >> "${GITHUB_ENV}"
+          ls -lh "${ipa_file}"
+
+      - name: Verify unsigned IPA and generate release notes
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import plistlib
+          import re
+          import sys
+          import textwrap
+          import zipfile
+          from pathlib import Path
+
+          try:
+              ipa_path = Path(os.environ["IPA_FILE"])
+              tag = os.environ["TAG"]
+              repo = os.environ["GITHUB_REPOSITORY"]
+              branch = os.environ["RELEASE_BRANCH"]
+              notes_path = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+              summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+              with zipfile.ZipFile(ipa_path) as zf:
+                  names = zf.namelist()
+                  app_matches = []
+                  for n in names:
+                      m = re.fullmatch(r"Payload/([^/]+\.app)/Info\.plist", n)
+                      if m:
+                          app_matches.append((m.group(1), n))
+                  if len(app_matches) != 1:
+                      raise ValueError(f"Expected exactly 1 .app Info.plist, found: {app_matches}")
+
+                  app_name, app_info_key = app_matches[0]
+                  app_dir = f"Payload/{app_name}"
+                  widget_info_key = f"{app_dir}/PlugIns/DownloadsWidgetExtension.appex/Info.plist"
+                  frameworks_prefix = f"{app_dir}/Frameworks/"
+
+                  signed_entries = [
+                      n for n in names
+                      if re.match(r"^Payload/[^/]+\.app(?:/PlugIns/[^/]+\.appex)?/_CodeSignature/", n)
+                  ]
+                  app_info = plistlib.loads(zf.read(app_info_key))
+                  widget_info = plistlib.loads(zf.read(widget_info_key)) if widget_info_key in names else None
+
+                  bundle_id = app_info.get("CFBundleIdentifier")
+                  display_name = app_info.get("CFBundleDisplayName")
+                  bundle_name = app_info.get("CFBundleName")
+                  effective_name = display_name or bundle_name
+                  short_version = app_info.get("CFBundleShortVersionString")
+                  build_version = app_info.get("CFBundleVersion")
+                  min_os = app_info.get("MinimumOSVersion")
+                  widget_bundle_id = widget_info.get("CFBundleIdentifier") if widget_info is not None else None
+
+                  frameworks = set()
+                  for name in names:
+                      if name.startswith(frameworks_prefix):
+                          rel = name[len(frameworks_prefix):]
+                          top = rel.split("/", 1)[0]
+                          if top.endswith(".framework"):
+                              frameworks.add(top)
+                  sorted_frameworks = sorted(frameworks)
+
+                  if widget_info is None:
+                      raise ValueError(f"Missing widget extension Info.plist: {widget_info_key}")
+                  if signed_entries:
+                      raise ValueError(f"IPA is unexpectedly signed: {signed_entries[:5]}")
+
+                  assert bundle_id == "com.nuvio.aether", f"Unexpected bundle ID: {bundle_id}"
+                  assert effective_name == "Nuvio Aether", f"Unexpected display/bundle name: {effective_name}"
+                  assert short_version == tag, f"Version {short_version} != tag {tag}"
+                  assert min_os == "17.4", f"Unexpected MinimumOSVersion: {min_os}"
+                  assert widget_bundle_id == "com.nuvio.aether.DownloadsWidgetExtension", (
+                      f"Unexpected widget bundle ID: {widget_bundle_id}"
+                  )
+                  if not any(fw.startswith("AetherLib") for fw in sorted_frameworks):
+                      raise ValueError(f"No AetherLib*.framework found in: {sorted_frameworks}")
+                  mpv_frameworks = [fw for fw in sorted_frameworks if "mpv" in fw.lower()]
+                  if mpv_frameworks:
+                      raise ValueError(f"Unexpected mpv frameworks still bundled: {mpv_frameworks}")
+
+              size = ipa_path.stat().st_size
+              h = hashlib.sha256()
+              with ipa_path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+
+              source_url = f"https://github.com/{repo}/raw/refs/heads/{branch}/store.json"
+              frameworks_str = ", ".join(sorted_frameworks)
+
+              notes = textwrap.dedent(f"""\
+                  ## SideStore / SideInstaller Source
+
+                  ```
+                  {source_url}
+                  ```
+
+                  Add this URL in SideStore / SideInstaller → **Sources** to install **Nuvio Aether** and receive updates in place alongside regular **Nuvio Enhanced** (`com.nuvio.media`).
+
+                  ## What's Changed
+                  - Built on **NuvioMobile-Enhanced `{short_version}`** (build `{build_version}`) with all `composeApp` UI, Smart Streams, catalogs, and batch downloads kept intact.
+                  - Replaced **MPVKit** with **AetherEngine 7.x (`>= 7.87.0`)** on iOS with full hook parity:
+                    - Native **E-AC-3 Dolby Atmos / multichannel Spatial Audio** (passthrough preserved when volume ≤ 100% and Night Mode is off)
+                    - **Dolby Vision** Profiles 5/7/8, HDR10+, and **VideoToolbox** hardware decode
+                    - **Seek-bar thumbnail previews** via `FrameExtractor` (including HLS segment fallback)
+                    - **AudioSync spot decoder** using `AetherLibav*` over custom AVIO HTTP range / file readers
+                    - **Anime4K Metal line-art upscaling** (`LineArtSettings` + live switching on iOS 26+ devices)
+                    - **GPU deinterlace / decomb** mapped to the motion smoothing toggle
+                    - **Night Mode** dynamic range shaping combined with **0–200% volume boost**
+                    - **Subtitles**: `outlineBlur`, `customizeAss` / `assScale`, all 9 `\\an` alignments + `\\pos`, initial external subtitle RTL fixes, and thread-safe CoreText **PiP subtitle burn-in** (`subtitleFrameOverlayProvider`)
+                    - **Multi-key ClearKey decryption** (`%N%` length-prefixed dictionaries)
+                    - Picture in Picture via `PictureInPictureSession`
+                  - Configured side-by-side identity: **Nuvio Aether** (`{bundle_id}` + `{widget_bundle_id}`).
+                  - Requires **iOS {min_os} or later** (AetherEngine platform floor).
+
+                  ## Known Limitations
+                  - No 24→60 frame interpolation (AetherEngine exposes GPU deinterlacing/decomb rather than motion-interpolation frame synthesis).
+                  - Anime4K line-art upscaling requires **iOS 26+ on a real device** and applies to SDR content.
+                  - Separate split external `audioUrl` streams are not supported by AetherEngine (primary stream audio plays).
+                  - `mpv` deband and brightness/contrast/saturation/gamma filters are not exposed by AetherEngine.
+
+                  ## Verification
+                  - **File:** `{ipa_path.name}`
+                  - **Bundle ID:** `{bundle_id}`
+                  - **Widget Bundle ID:** `{widget_bundle_id}`
+                  - **Display Name:** `{effective_name}`
+                  - **Version / Build:** `{short_version}` (`{build_version}`)
+                  - **MinimumOSVersion:** `{min_os}`
+                  - **Unsigned:** `true` (app & widget extension `_CodeSignature` absent; prebuilt `AetherLib*` frameworks are re-signed on sideload)
+                  - **Size:** `{size}` bytes ({size / (1024 * 1024):.2f} MiB)
+                  - **SHA-256:** `{digest}`
+                  - **Embedded Frameworks:** `{frameworks_str}`
+              """)
+              notes_path.write_text(notes, encoding="utf-8")
+              with summary_path.open("a", encoding="utf-8") as sf:
+                  sf.write(notes)
+          except Exception as exc:
+              msg = str(exc).replace("\n", " ")
+              print(f"::error::{type(exc).__name__}: {msg}", flush=True)
+              sys.exit(1)
+          PY
+
+      - name: Publish GitHub Release
+        run: |
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${IPA_FILE}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${RELEASE_TITLE}" --notes-file "${notes_file}"
+          else
+            gh release create "${TAG}" "${IPA_FILE}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${RELEASE_BRANCH}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${notes_file}"
+          fi
+
+      - name: Update store.json and close resolved sync issues
+        run: |
+          release_json="${RUNNER_TEMP}/release.json"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "${release_json}"
+
+          release_date="$(jq -r '.published_at // empty' "${release_json}")"
+          release_url="$(jq -r '.html_url // empty' "${release_json}")"
+          download_url="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .browser_download_url' "${release_json}")"
+          remote_size="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .size' "${release_json}")"
+          remote_digest="$(jq -r --arg name "${IPA_NAME}" '.assets[] | select(.name == $name) | .digest // empty' "${release_json}")"
+          local_size="$(stat -c '%s' "${IPA_FILE}")"
+          local_digest="$(sha256sum "${IPA_FILE}" | awk '{print $1}')"
+
+          if [[ -z "${release_date}" || -z "${download_url}" ]]; then
+            echo "Missing published_at or download_url for ${TAG} / ${IPA_NAME}" >&2
+            exit 1
+          fi
+          if [[ "${remote_size}" != "${local_size}" ]]; then
+            echo "Published IPA size ${remote_size} does not match local size ${local_size}." >&2
+            exit 1
+          fi
+          if [[ -n "${remote_digest}" && "${remote_digest}" != "sha256:${local_digest}" ]]; then
+            echo "Published IPA digest ${remote_digest} does not match local sha256:${local_digest}." >&2
+            exit 1
+          fi
+
+          python3 - "${SOURCE_FILE}" "${IPA_FILE}" "${TAG%-beta}" <<'PY'
+          import json
+          import plistlib
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          source_path = Path(sys.argv[1])
+          ipa_path = Path(sys.argv[2])
+          release_version = sys.argv[3]
+
+          with zipfile.ZipFile(ipa_path) as zf:
+              info_key = next(n for n in zf.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              app_info = plistlib.loads(zf.read(info_key))
+          bundle_id = app_info.get("CFBundleIdentifier")
+          build_version = app_info.get("CFBundleVersion")
+
+          data = json.loads(source_path.read_text(encoding="utf-8"))
+          changed = False
+          for app in data.get("apps", []):
+              if app.get("bundleIdentifier") == bundle_id:
+                  versions = app.get("versions", [])
+                  filtered = [
+                      v for v in versions
+                      if not (v.get("version") == release_version and v.get("buildVersion") != build_version)
+                  ]
+                  if len(filtered) != len(versions):
+                      app["versions"] = filtered
+                      changed = True
+          if changed:
+              source_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          python3 scripts/update-store-source.py \
+            --source "${SOURCE_FILE}" \
+            --ipa "${IPA_FILE}" \
+            --release-notes "${notes_file}" \
+            --release-version "${TAG%-beta}" \
+            --release-date "${release_date}" \
+            --download-url "${download_url}"
+
+          if [[ -n "$(git status --porcelain -- "${SOURCE_FILE}")" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "${SOURCE_FILE}"
+            git commit -m "chore(store): publish ${TAG}"
+            git pull --rebase origin "${RELEASE_BRANCH}"
+            git push origin "HEAD:${RELEASE_BRANCH}"
+          fi
+
+          open_issues="$(gh issue list --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --state open --json number --jq '.[].number' || true)"
+          for num in ${open_issues}; do
+            gh issue close "${num}" --repo "${GITHUB_REPOSITORY}" --comment "Resolved and released ${TAG}: ${release_url}" || true
+          done
