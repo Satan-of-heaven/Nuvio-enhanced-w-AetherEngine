@@ -33,8 +33,8 @@ internal data class GitHubAssetDto(
 internal class NoChannelReleaseException : IllegalStateException()
 
 internal const val GITHUB_API_BASE = "https://api.github.com"
-internal const val GITHUB_OWNER = "luqmanfadlli"
-internal const val GITHUB_REPO = "NuvioMobile-Enhanced"
+internal const val GITHUB_OWNER = "Satan-of-heaven"
+internal const val GITHUB_REPO = "Nuvio-enhanced-w-AetherEngine"
 
 internal object AppUpdaterRepository {
     private val json = Json {

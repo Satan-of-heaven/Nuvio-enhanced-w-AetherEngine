@@ -2,7 +2,7 @@ name: Sync Upstream and Release
 
 on:
   schedule:
-    - cron: '0 4 * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       force_build:
@@ -114,6 +114,25 @@ jobs:
           if git ls-files -u -- iosApp/Configuration/Version.xcconfig | grep -q .; then
             git checkout --theirs -- iosApp/Configuration/Version.xcconfig
             git add iosApp/Configuration/Version.xcconfig
+          fi
+
+          # Always keep Nuvio Aether's in-app updater & What's New pointed at this fork's releases.
+          updater_repo_file="composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/AppUpdaterRepository.kt"
+          if git ls-files -u -- "${updater_repo_file}" | grep -q .; then
+            git checkout --theirs -- "${updater_repo_file}"
+          fi
+          if [[ -f "${updater_repo_file}" ]]; then
+            python3 - "${updater_repo_file}" "${GITHUB_REPOSITORY}" <<'PY'
+          import re, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          owner, repo = sys.argv[2].split("/", 1)
+          text = p.read_text(encoding="utf-8")
+          text = re.sub(r'(internal const val GITHUB_OWNER\s*=\s*)"[^"]*"', rf'\1"{owner}"', text, count=1)
+          text = re.sub(r'(internal const val GITHUB_REPO\s*=\s*)"[^"]*"', rf'\1"{repo}"', text, count=1)
+          p.write_text(text, encoding="utf-8")
+          PY
+            git add "${updater_repo_file}"
           fi
 
           unmerged="$(git ls-files -u | awk '{print $4}' | sort -u || true)"
