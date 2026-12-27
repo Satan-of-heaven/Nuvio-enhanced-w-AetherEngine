@@ -384,7 +384,7 @@ final class AetherSubtitleOverlayView: UIView {
             joined.append(part)
         }
         container.label.attributedText = joined
-        let bgColor = style.usesAuthorAssStyle ? .clear : style.backgroundColor
+        let bgColor: UIColor = style.usesAuthorAssStyle ? .clear : style.backgroundColor
         container.backgroundColor = bgColor
         container.layer.cornerRadius = bgColor.cgColor.alpha > 0.01 ? 6.0 : 0.0
         container.isHidden = false

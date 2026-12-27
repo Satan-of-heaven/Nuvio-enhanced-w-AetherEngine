@@ -844,7 +844,7 @@ final class AetherPlayerViewController: UIViewController {
             instance.deactivatesAudioSessionOnStop = true
             instance.videoGravity = .resizeAspect
             let renderer = self.pipSubtitleRenderer
-            instance.subtitleFrameOverlayProvider = { ptsSeconds, frameSize, hasCachedOverlay in
+            instance.subtitleFrameOverlayProvider = { @Sendable ptsSeconds, frameSize, hasCachedOverlay in
                 renderer.renderOverlay(
                     ptsSeconds: ptsSeconds,
                     frameSize: frameSize,
@@ -1512,9 +1512,9 @@ final class AetherPlayerViewController: UIViewController {
         optionsReloadTask = Task { @MainActor [weak self] in
             guard let self, !self.isDestroyed, self.loadGeneration == generation else { return }
             do {
-                _ = try await engine.reloadAtCurrentPosition { proposed in
+                _ = try await engine.reloadAtCurrentPosition(applying: { proposed in
                     self.applyVideoLoadOptions(&proposed)
-                }
+                })
                 guard !self.isDestroyed, self.loadGeneration == generation else { return }
                 self.lastAppliedVideoOptions = targetSnapshot
                 self.syncPiPSubtitleRenderer(invalidate: true)

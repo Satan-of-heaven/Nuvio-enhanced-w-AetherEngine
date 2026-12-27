@@ -549,14 +549,21 @@ private final class AudioSyncSpotDecoder {
                 reader.close()
                 return AudioSyncNativeSpotResult(sampled: 0, bytes: 0, failure: "out of memory")
             }
+            let readCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int32) -> Int32 = audioSyncAvioRead
+            let seekCallback: (@convention(c) (UnsafeMutableRawPointer?, Int64, Int32) -> Int64)?
+            if reader.isSeekable {
+                seekCallback = audioSyncAvioSeek
+            } else {
+                seekCallback = nil
+            }
             var avioContext = avio_alloc_context(
                 avioRawBuffer,
                 avioBufferSize,
                 0,
                 Unmanaged.passUnretained(readerBox).toOpaque(),
-                audioSyncAvioRead,
+                readCallback,
                 nil,
-                reader.isSeekable ? audioSyncAvioSeek : nil
+                seekCallback
             )
             guard let io = avioContext else {
                 av_free(avioRawBuffer)

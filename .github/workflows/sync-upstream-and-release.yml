@@ -313,7 +313,51 @@ jobs:
           ) &
           monitor_pid=$!
           trap 'kill "${monitor_pid}" 2>/dev/null || true' EXIT
-          ./scripts/build-ios-ipa.sh
+          log_file="${RUNNER_TEMP}/xcodebuild.log"
+          err_file="${RUNNER_TEMP}/xcodebuild-errors.txt"
+          set +e
+          ./scripts/build-ios-ipa.sh 2>&1 | tee "${log_file}"
+          build_status=${PIPESTATUS[0]}
+          set -e
+          if (( build_status != 0 )); then
+            python3 - "${log_file}" "${err_file}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          log_path, err_path = Path(sys.argv[1]), Path(sys.argv[2])
+          lines = log_path.read_text(errors="replace").splitlines()
+          pattern = re.compile(
+              r"(?i)(\berror:|fatal error:|multiple commands produce|undefined symbols|"
+              r"ld:|duplicate symbol|no such module|cannot find|cannot convert|"
+              r"cannot infer|does not conform|command .* failed|\*\* build failed \*\*)"
+          )
+          seen = set()
+          matched = []
+          for line in lines:
+              s = line.strip()
+              if not s or s.startswith("::group::") or s.startswith("::endgroup::"):
+                  continue
+              if pattern.search(s) and s not in seen:
+                  seen.add(s)
+                  matched.append(s)
+          tail = [l.strip() for l in lines if l.strip() and not l.strip().startswith("::")][-20:]
+          excerpt = matched[:40] if matched else tail
+          if matched and len(matched) < 5:
+              for t in tail:
+                  if t not in seen:
+                      excerpt.append(t)
+          err_path.write_text("\n".join(excerpt) + "\n")
+
+          def esc(text: str) -> str:
+              return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          chunk_size = 8
+          chunks = [excerpt[i:i + chunk_size] for i in range(0, min(len(excerpt), 40), chunk_size)]
+          for idx, chunk in enumerate(chunks, 1):
+              print(f"::error title=Xcode build error ({idx}/{len(chunks)})::{esc(chr(10).join(chunk))}")
+          PY
+            exit "${build_status}"
+          fi
 
       - name: Upload built IPA
         uses: actions/upload-artifact@v7
@@ -342,6 +386,11 @@ jobs:
           \`gh api repos/${GITHUB_REPOSITORY}/check-runs/<job_id>/annotations\`
           EOF
           )"
+          err_file="${RUNNER_TEMP}/xcodebuild-errors.txt"
+          if [[ -s "${err_file}" ]]; then
+            extracted="$(head -c 4000 "${err_file}")"
+            issue_body="${issue_body}"$'\n\n'"### Extracted build errors"$'\n\n```text\n'"${extracted}"$'\n```'
+          fi
           existing_num="$(gh issue list --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --state open --json number,title --jq "map(select(.title | startswith(\"[Auto-Sync] iOS build failed\"))) | .[0].number // empty")"
           if [[ -n "${existing_num}" ]]; then
             gh issue edit "${existing_num}" --repo "${GITHUB_REPOSITORY}" --title "${issue_title}" --body "${issue_body}"
