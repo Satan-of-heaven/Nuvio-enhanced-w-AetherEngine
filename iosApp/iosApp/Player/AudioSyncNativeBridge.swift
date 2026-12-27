@@ -236,7 +236,12 @@ private final class AudioSyncHttpRangeReader: AudioSyncByteReader {
         self.isCancelled = isCancelled
     }
 
-    func open() -> Result<Void, String> {
+    enum OpenResult {
+        case success
+        case failure(String)
+    }
+
+    func open() -> OpenResult {
         let targetString = SeekPreviewLinkResolver.shared.directURL(for: originalURL, headers: headers) ?? originalURL
         guard let targetURL = URL(string: targetString),
               let scheme = targetURL.scheme?.lowercased(),
@@ -303,7 +308,7 @@ private final class AudioSyncHttpRangeReader: AudioSyncByteReader {
         guard isSeekable else {
             return .failure("stream cannot seek")
         }
-        return .success(())
+        return .success
     }
 
     func read(into buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> Int32 {
