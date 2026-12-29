@@ -10,7 +10,7 @@ import UIKit
 /// HDR/Dolby Vision tone-mapped to SDR stills). Progressive files (MKV/MP4/WebM/TS) are read directly
 /// with HTTP range requests. HLS playlists are not accepted by the extractor's VOD path, so for those
 /// the covering media segment is resolved from the playlist and its first keyframe is decoded instead.
-final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
+final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator, @unchecked Sendable {
     private let url: String
     private let headers: [String: String]
     private let abortFlag = SeekPreviewAbortFlag()
@@ -18,6 +18,7 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
 
     private static let jpegQuality: CGFloat = 0.82
     private static let decodeTimeout: TimeInterval = 20
+    private static let cleanupQueue = DispatchQueue(label: "NuvioSeekPreviewCleanup", qos: .utility)
 
     private var extractor: FrameExtractor?
     private var didAttemptOpen = false
@@ -30,22 +31,32 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
     private var hlsPlaylist: SeekPreviewHlsPlaylist?
     private var hlsSegmentExtractors: [String: FrameExtractor] = [:]
     private var hlsSegmentOrder: [String] = []
-    private static let maxCachedSegmentExtractors = 3
-    private var currentTask: Task<CGImage?, Never>?
+    private static let maxCachedSegmentExtractors = 2
+    private let waitLock = NSLock()
+    private var activeWait: SeekPreviewWaitHandle?
+    private let observerLock = NSLock()
+    private var memoryWarningObserver: NSObjectProtocol?
 
     init(url: String, headers: [String: String]) {
         self.url = url
         self.headers = headers
         super.init()
+        registerMemoryWarningObserver()
     }
 
     deinit {
+        removeMemoryWarningObserver()
         releaseResources()
     }
 
     func frameJpeg(positionMs: Int64, maxWidth: Int32) -> Data? {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            if abortFlag.isSet {
+                releaseResources()
+            }
+            lock.unlock()
+        }
         lastErrorMessage = nil
         lastTimingNote = nil
         guard !abortFlag.isSet else {
@@ -58,6 +69,10 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
             lastErrorMessage = openErrorMessage ?? "stream could not be opened"
             return nil
         }
+        guard !abortFlag.isSet else {
+            lastErrorMessage = "cancelled"
+            return nil
+        }
         let afterOpen = Date()
         let width = max(16, Int(maxWidth))
         let seconds = Double(max(0, positionMs)) / 1000.0
@@ -67,6 +82,10 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
         if let playlist = hlsPlaylist {
             guard let (segment, extractor) = hlsExtractor(for: seconds, playlist: playlist) else {
                 lastErrorMessage = lastErrorMessage ?? "HLS segment unavailable"
+                return nil
+            }
+            guard !abortFlag.isSet else {
+                lastErrorMessage = "cancelled"
                 return nil
             }
             stepNote = "HLS segment #\(segment.index) keyframe decode"
@@ -118,15 +137,24 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
 
     func cancel() {
         abortFlag.set()
-        currentTaskSnapshot()?.cancel()
+        cancelActiveWait()
     }
 
     func close() {
         abortFlag.set()
-        currentTaskSnapshot()?.cancel()
-        lock.lock()
-        defer { lock.unlock() }
-        releaseResources()
+        removeMemoryWarningObserver()
+        cancelActiveWait()
+        if lock.try() {
+            releaseResources()
+            lock.unlock()
+        } else {
+            Self.cleanupQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.releaseResources()
+                self.lock.unlock()
+            }
+        }
     }
 
     // MARK: Opening
@@ -211,35 +239,97 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
     // MARK: Helpers
 
     private func runBlocking(_ work: @escaping @Sendable () async -> CGImage?) -> CGImage? {
-        let semaphore = DispatchSemaphore(value: 0)
+        guard !abortFlag.isSet else { return nil }
+        let waitHandle = SeekPreviewWaitHandle()
         let box = SeekPreviewImageBox()
+        setActiveWait(waitHandle)
+        defer { setActiveWait(nil) }
+        if abortFlag.isSet {
+            return nil
+        }
         let task = Task<CGImage?, Never> {
             let image = await work()
             box.set(image)
-            semaphore.signal()
+            waitHandle.finish()
             return image
         }
-        setCurrentTask(task)
-        defer { setCurrentTask(nil) }
-        if semaphore.wait(timeout: .now() + Self.decodeTimeout) == .timedOut {
-            task.cancel()
+        waitHandle.attach(task)
+        if waitHandle.wait(timeout: .now() + Self.decodeTimeout) == .timedOut {
+            waitHandle.cancel()
             lastErrorMessage = "timed out after \(Int(Self.decodeTimeout)) s"
+            return nil
+        }
+        if abortFlag.isSet {
             return nil
         }
         return box.get()
     }
 
-    private let taskLock = NSLock()
-    private func setCurrentTask(_ task: Task<CGImage?, Never>?) {
-        taskLock.lock()
-        currentTask = task
-        taskLock.unlock()
+    private func setActiveWait(_ handle: SeekPreviewWaitHandle?) {
+        waitLock.lock()
+        activeWait = handle
+        waitLock.unlock()
     }
 
-    private func currentTaskSnapshot() -> Task<CGImage?, Never>? {
-        taskLock.lock()
-        defer { taskLock.unlock() }
-        return currentTask
+    private func cancelActiveWait() {
+        waitLock.lock()
+        let handle = activeWait
+        waitLock.unlock()
+        handle?.cancel()
+    }
+
+    private func registerMemoryWarningObserver() {
+        let token = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
+        observerLock.lock()
+        memoryWarningObserver = token
+        observerLock.unlock()
+    }
+
+    private func removeMemoryWarningObserver() {
+        observerLock.lock()
+        let token = memoryWarningObserver
+        memoryWarningObserver = nil
+        observerLock.unlock()
+        if let token {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func handleMemoryWarning() {
+        if lock.try() {
+            flushCachesLocked()
+            lock.unlock()
+        } else {
+            Self.cleanupQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.flushCachesLocked()
+                self.lock.unlock()
+            }
+        }
+    }
+
+    private func flushCachesLocked() {
+        if abortFlag.isSet {
+            releaseResources()
+            return
+        }
+        let extractors = Array(hlsSegmentExtractors.values) + (extractor.map { [$0] } ?? [])
+        hlsSegmentExtractors = [:]
+        hlsSegmentOrder = []
+        extractor = nil
+        if hlsPlaylist == nil {
+            didAttemptOpen = false
+        }
+        for item in extractors {
+            Task { await item.shutdown() }
+        }
     }
 
     /// A direct link can expire (signed CDN address); forget it so the next picture
@@ -269,6 +359,49 @@ final class FFmpegSeekPreviewGenerator: NSObject, NuvioSeekPreviewGenerator {
         for item in extractors {
             Task { await item.shutdown() }
         }
+    }
+}
+
+private final class SeekPreviewWaitHandle: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var signalled = false
+    private var task: Task<CGImage?, Never>?
+
+    func attach(_ task: Task<CGImage?, Never>) {
+        lock.lock()
+        let alreadyCancelled = signalled
+        self.task = task
+        lock.unlock()
+        if alreadyCancelled {
+            task.cancel()
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        let shouldSignal = !signalled
+        signalled = true
+        lock.unlock()
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        let shouldSignal = !signalled
+        signalled = true
+        let activeTask = task
+        lock.unlock()
+        activeTask?.cancel()
+        if shouldSignal {
+            semaphore.signal()
+        }
+    }
+
+    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
+        semaphore.wait(timeout: timeout)
     }
 }
 
