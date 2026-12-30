@@ -197,6 +197,58 @@ jobs:
           fi
 
           version_file="iosApp/Configuration/Version.xcconfig"
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            bumped_info="$(python3 - "${version_file}" <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          vf = Path(sys.argv[1])
+          raw = vf.read_text(encoding="utf-8")
+          m_ver = re.search(r"^\s*MARKETING_VERSION\s*=\s*([^\s#]+)", raw, re.M)
+          m_bld = re.search(r"^\s*CURRENT_PROJECT_VERSION\s*=\s*([^\s#]+)", raw, re.M)
+          cur_ver = m_ver.group(1) if m_ver else ""
+          cur_bld = int(m_bld.group(1)) if (m_bld and m_bld.group(1).isdigit()) else 0
+
+          best_ver, best_bld = cur_ver, cur_bld
+          for feed in ("store.json", "store-beta.json"):
+              try:
+                  out = subprocess.check_output(
+                      ["git", "show", f"upstream/enhanced:{feed}"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  )
+                  data = json.loads(out)
+                  for app in data.get("apps", []):
+                      versions = app.get("versions") or []
+                      if not versions:
+                          continue
+                      top = versions[0]
+                      v = str(top.get("version") or "").strip()
+                      b_raw = str(top.get("buildVersion") or "").strip()
+                      if not v or not b_raw.isdigit():
+                          continue
+                      b = int(b_raw)
+                      if b > best_bld:
+                          best_ver, best_bld = v, b
+              except Exception:
+                  pass
+
+          if best_bld > cur_bld and best_ver:
+              vf.write_text(f"CURRENT_PROJECT_VERSION={best_bld}\nMARKETING_VERSION={best_ver}\n", encoding="utf-8")
+              print(f"{best_ver} {best_bld}")
+          PY
+            )"
+            if [[ -n "${bumped_info}" ]]; then
+              echo "Detected newer upstream release in store feed: ${bumped_info}"
+              git add "${version_file}"
+              git commit -m "chore(ios): sync release version ${bumped_info} from upstream store feed"
+              git push origin "HEAD:${RELEASE_BRANCH}"
+            fi
+          fi
+
           tag="$(sed -nE 's/^[[:space:]]*MARKETING_VERSION[[:space:]]*=[[:space:]]*([^[:space:]#]+).*$/\1/p' "${version_file}" | head -n 1)"
           build_version="$(sed -nE 's/^[[:space:]]*CURRENT_PROJECT_VERSION[[:space:]]*=[[:space:]]*([^[:space:]#]+).*$/\1/p' "${version_file}" | head -n 1)"
           head_sha="$(git rev-parse HEAD)"
