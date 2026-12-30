@@ -78,6 +78,7 @@ import com.nuvio.app.features.simkl.simklBrandPainter
 import com.nuvio.app.features.tracking.TrackingProviderId
 import com.nuvio.app.features.tracking.TrackingRefreshIntent
 import com.nuvio.app.features.trakt.TraktAuthRepository
+import com.nuvio.app.features.trakt.TraktConfig
 import com.nuvio.app.features.trakt.TraktSyncRepository
 import com.nuvio.app.features.trakt.TraktAuthUiState
 import com.nuvio.app.features.trakt.TraktBrandAsset
@@ -332,8 +333,13 @@ private fun TraktProviderCard(
         },
         errorMessage = uiState.errorMessage ?: syncErrorMessage,
         onConnectRequested = {
-            TraktAuthRepository.setAuthenticationMethod(TraktAuthenticationMethod.BROWSER_REDIRECT)
-            TraktAuthRepository.onConnectRequested()
+            if (TraktConfig.CLIENT_SECRET.isBlank()) {
+                onConnectWithCodeRequested()
+                null
+            } else {
+                TraktAuthRepository.setAuthenticationMethod(TraktAuthenticationMethod.BROWSER_REDIRECT)
+                TraktAuthRepository.onConnectRequested()
+            }
         },
         onConnectWithCodeRequested = onConnectWithCodeRequested,
         onResumeAuthorization = {
