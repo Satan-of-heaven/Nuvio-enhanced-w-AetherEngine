@@ -135,6 +135,28 @@ jobs:
             git add "${updater_repo_file}"
           fi
 
+          # Always default Nuvio Aether's in-app updater to the BETA channel on fresh installs.
+          update_channel_file="composeApp/src/commonMain/kotlin/com/nuvio/app/features/updater/UpdateChannel.kt"
+          if git ls-files -u -- "${update_channel_file}" | grep -q .; then
+            git checkout --theirs -- "${update_channel_file}"
+          fi
+          if [[ -f "${update_channel_file}" ]]; then
+            python3 - "${update_channel_file}" <<'PY'
+          import re, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8")
+          text = re.sub(
+              r"(fun defaultForVersion\([^)]*\):\s*UpdateChannel\s*=\s*)(?:if\s*\([^)]*\)\s*BETA\s*else\s*STABLE|STABLE|BETA)",
+              r"\1BETA",
+              text,
+              count=1,
+          )
+          p.write_text(text, encoding="utf-8")
+          PY
+            git add "${update_channel_file}"
+          fi
+
           unmerged="$(git ls-files -u | awk '{print $4}' | sort -u || true)"
           if [[ -n "${unmerged}" ]]; then
             echo "Merge conflict detected in:"
