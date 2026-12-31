@@ -601,10 +601,16 @@ actual fun PlatformPlayerSurface(
         var lastReportedError: String? = null
         var chapters = emptyList<PlayerChapter>()
         var chaptersDurationMs = 0L
+        var chaptersCount = 0
         while (isActive) {
             val durationMs = bridge.getDurationMs()
-            if (durationMs > 0L && durationMs != chaptersDurationMs) {
+            val chapterCount = bridge.getProperty("chapter-list/count").trim().toIntOrNull() ?: 0
+            if (chapterCount <= 0 && chaptersCount != 0) {
+                chaptersCount = 0
+                chapters = emptyList()
+            } else if (chapterCount > 0 && (chapterCount != chaptersCount || (durationMs > 0L && durationMs != chaptersDurationMs))) {
                 chaptersDurationMs = durationMs
+                chaptersCount = chapterCount
                 chapters = PlayerChapters.normalize(mpvChapters { name -> bridge.getProperty(name).ifBlank { null } })
             }
             val videoWidth = bridge.getVideoWidth().coerceAtLeast(0)

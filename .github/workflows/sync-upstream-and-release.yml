@@ -543,12 +543,20 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Configure runtime properties
-        if: env.RELEASE_PROPERTIES_BASE64 != ''
+        env:
+          INTRODB_API_URL: https://api.introdb.app
         run: |
-          printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
+          if [[ -n "${RELEASE_PROPERTIES_BASE64:-}" ]]; then
+            printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
+          else
+            : > local.properties
+          fi
           sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
-          if [[ -n "${CONTRIBUTIONS_URL}" ]]; then
-            printf 'CONTRIBUTIONS_URL=%s\n' "${CONTRIBUTIONS_URL}" >> local.properties
+          if [[ -n "${CONTRIBUTIONS_URL}" ]] && ! grep -qE '^[[:space:]]*CONTRIBUTIONS_URL[[:space:]]*=' local.properties; then
+            printf '\nCONTRIBUTIONS_URL=%s\n' "${CONTRIBUTIONS_URL}" >> local.properties
+          fi
+          if [[ -n "${INTRODB_API_URL}" ]] && ! grep -qE '^[[:space:]]*INTRODB_API_URL[[:space:]]*=' local.properties; then
+            printf '\nINTRODB_API_URL=%s\n' "${INTRODB_API_URL}" >> local.properties
           fi
 
       - name: Constrain Gradle memory for the hosted runner
