@@ -103,8 +103,8 @@ jobs:
           git checkout HEAD -- .github/workflows
           git diff --cached --name-only --diff-filter=A -- .github/workflows/ | xargs -r git rm -f -- || true
 
-          # Always keep fork-owned identity, store feeds, and build script intact.
-          for path in store.json store-beta.json iosApp/Configuration/Config.xcconfig scripts/build-ios-ipa.sh; do
+          # Always keep fork-owned docs, identity, store feeds, and build script intact.
+          for path in README.md store.json store-beta.json iosApp/Configuration/Config.xcconfig scripts/build-ios-ipa.sh; do
             if git ls-files -u -- "${path}" | grep -q . || ! git diff --quiet HEAD -- "${path}"; then
               git checkout HEAD -- "${path}"
             fi
@@ -622,26 +622,13 @@ jobs:
                   Add this URL in SideStore / SideInstaller → **Sources** to install **Nuvio Aether** and receive updates in place alongside regular **Nuvio Enhanced** (`com.nuvio.media`).
 
                   ## What's Changed
-                  - Built on **NuvioMobile-Enhanced `{short_version}`** (build `{build_version}`) with all `composeApp` UI, Smart Streams, catalogs, and batch downloads kept intact.
-                  - Replaced **MPVKit** with **AetherEngine 7.x (`>= 7.87.0`)** on iOS with full hook parity:
-                    - Native **E-AC-3 Dolby Atmos / multichannel Spatial Audio** (passthrough preserved when volume ≤ 100% and Night Mode is off)
-                    - **Dolby Vision** Profiles 5/7/8, HDR10+, and **VideoToolbox** hardware decode
-                    - **Seek-bar thumbnail previews** via `FrameExtractor` (including HLS segment fallback)
-                    - **AudioSync spot decoder** using `AetherLibav*` over custom AVIO HTTP range / file readers
-                    - **Anime4K Metal line-art upscaling** (`LineArtSettings` + live switching on iOS 26+ devices)
-                    - **GPU deinterlace / decomb** mapped to the motion smoothing toggle
-                    - **Night Mode** dynamic range shaping combined with **0–200% volume boost**
-                    - **Subtitles**: `outlineBlur`, `customizeAss` / `assScale`, all 9 `\\an` alignments + `\\pos`, initial external subtitle RTL fixes, and thread-safe CoreText **PiP subtitle burn-in** (`subtitleFrameOverlayProvider`)
-                    - **Multi-key ClearKey decryption** (`%N%` length-prefixed dictionaries)
-                    - Picture in Picture via `PictureInPictureSession`
-                  - Configured side-by-side identity: **Nuvio Aether** (`{bundle_id}` + `{widget_bundle_id}`).
-                  - Requires **iOS {min_os} or later** (AetherEngine platform floor).
+                  - Synced with **NuvioMobile-Enhanced `{short_version}`** (build `{build_version}`).
+                  - **AetherEngine 7.x** (`>= 7.87.0`) replacing `MPVKit`: Dolby Atmos / Spatial Audio, Dolby Vision (P5/7/8), HDR10+, VideoToolbox, seek-bar thumbnails, AudioSync, Anime4K Metal (iOS 26+), Night Mode + volume boost, PiP subtitle burn-in, and ClearKey multi-key.
+                  - Side-by-side identity (`{bundle_id}` + `{widget_bundle_id}`), requires **iOS {min_os}+**.
 
                   ## Known Limitations
-                  - No 24→60 frame interpolation (AetherEngine exposes GPU deinterlacing/decomb rather than motion-interpolation frame synthesis).
-                  - Anime4K line-art upscaling requires **iOS 26+ on a real device** and applies to SDR content.
-                  - Separate split external `audioUrl` streams are not supported by AetherEngine (primary stream audio plays).
-                  - `mpv` deband and brightness/contrast/saturation/gamma filters are not exposed by AetherEngine.
+                  - No 24→60 frame interpolation (uses GPU deinterlace/decomb), no split external `audioUrl`, no `mpv` deband/color filters; Anime4K line-art requires iOS 26+ (SDR).
+                  - Official Nuvio sign-in unavailable; use Trakt (device code) or SIMKL for sync.
 
                   ## Verification
                   - **File:** `{ipa_path.name}`
