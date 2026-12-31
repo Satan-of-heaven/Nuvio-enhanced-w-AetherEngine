@@ -205,10 +205,193 @@ jobs:
           echo "merged=true" >> "${GITHUB_OUTPUT}"
           echo "conflict=false" >> "${GITHUB_OUTPUT}"
 
+      - name: Check and update AetherEngine
+        id: aether
+        env:
+          MERGE_CONFLICT: ${{ steps.merge.outputs.conflict }}
+          AETHER_REPO: superuser404notfound/AetherEngine
+        run: |
+          if [[ "${MERGE_CONFLICT}" == "true" ]]; then
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            echo "major_pending=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          pbx="iosApp/iosApp.xcodeproj/project.pbxproj"
+          release_json="$(gh api "repos/${AETHER_REPO}/releases/latest" 2>/dev/null || true)"
+          if [[ -z "${release_json}" ]]; then
+            echo "Warning: could not fetch latest ${AETHER_REPO} release; skipping."
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            echo "major_pending=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          latest_tag="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+          latest_url="$(jq -r '.html_url // empty' <<< "${release_json}")"
+          pkg_swift="$(gh api "repos/${AETHER_REPO}/contents/Package.swift?ref=${latest_tag}" -H "Accept: application/vnd.github.raw" 2>/dev/null || true)"
+
+          result="$(python3 - "${pbx}" "${latest_tag}" "${pkg_swift}" "${DRY_RUN}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          pbx_path = Path(sys.argv[1])
+          latest_tag = sys.argv[2].strip()
+          pkg_swift = sys.argv[3]
+          dry_run = sys.argv[4] == "true"
+
+          def parse_ver(v: str):
+              m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", v.strip())
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          latest_ver = parse_ver(latest_tag)
+          if not latest_ver:
+              print(json.dumps({"action": "skip", "reason": f"Unrecognized tag: {latest_tag}"}))
+              sys.exit(0)
+          latest_str = ".".join(str(x) for x in latest_ver)
+
+          text = pbx_path.read_text(encoding="utf-8")
+          m_cur_ae = re.search(
+              r'(repositoryURL\s*=\s*"https://github\.com/superuser404notfound/AetherEngine";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*)([0-9.]+)(;)',
+              text,
+              re.S,
+          )
+          if not m_cur_ae:
+              print(json.dumps({"action": "skip", "reason": "AetherEngine package ref not found in project.pbxproj"}))
+              sys.exit(0)
+
+          cur_ae_str = m_cur_ae.group(2)
+          cur_ae_ver = parse_ver(cur_ae_str) or (0, 0, 0)
+
+          m_cur_ff = re.search(
+              r'(repositoryURL\s*=\s*"(https://github\.com/superuser404notfound/(FFmpegBuild(?:-SPM)?))";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*)([0-9.]+)(;)',
+              text,
+              re.S,
+          )
+          cur_ff_url = m_cur_ff.group(2) if m_cur_ff else ""
+          cur_ff_name = m_cur_ff.group(3) if m_cur_ff else ""
+          cur_ff_str = m_cur_ff.group(4) if m_cur_ff else ""
+
+          m_pkg_ff = re.search(
+              r'\.package\(\s*url:\s*"(https://github\.com/superuser404notfound/(FFmpegBuild(?:-SPM)?))"[^)]*from:\s*"([0-9.]+)"',
+              pkg_swift,
+          )
+          new_ff_url = m_pkg_ff.group(1) if m_pkg_ff else cur_ff_url
+          new_ff_name = m_pkg_ff.group(2) if m_pkg_ff else cur_ff_name
+          new_ff_str = m_pkg_ff.group(3) if m_pkg_ff else cur_ff_str
+
+          ae_newer = latest_ver > cur_ae_ver
+          ff_changed = bool(m_cur_ff and (new_ff_url != cur_ff_url or new_ff_str != cur_ff_str))
+
+          if not ae_newer and not (latest_ver == cur_ae_ver and ff_changed):
+              print(json.dumps({
+                  "action": "noop",
+                  "cur_ae": cur_ae_str,
+                  "latest_ae": latest_str,
+                  "cur_ff": f"{cur_ff_name} {cur_ff_str}",
+              }))
+              sys.exit(0)
+
+          if latest_ver[0] != cur_ae_ver[0]:
+              print(json.dumps({
+                  "action": "major",
+                  "cur_ae": cur_ae_str,
+                  "latest_ae": latest_str,
+                  "cur_ff": f"{cur_ff_name} {cur_ff_str}",
+                  "new_ff": f"{new_ff_name} {new_ff_str}",
+                  "new_ff_url": new_ff_url,
+              }))
+              sys.exit(0)
+
+          if dry_run:
+              print(json.dumps({
+                  "action": "dry_run_update",
+                  "cur_ae": cur_ae_str,
+                  "latest_ae": latest_str,
+                  "cur_ff": f"{cur_ff_name} {cur_ff_str}",
+                  "new_ff": f"{new_ff_name} {new_ff_str}",
+              }))
+              sys.exit(0)
+
+          updated = re.sub(
+              r'(repositoryURL\s*=\s*"https://github\.com/superuser404notfound/AetherEngine";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*)[0-9.]+(;)',
+              rf'\g<1>{latest_str}\2',
+              text,
+              count=1,
+              flags=re.S,
+          )
+          if m_cur_ff and ff_changed:
+              updated = re.sub(
+                  r'(repositoryURL\s*=\s*")https://github\.com/superuser404notfound/FFmpegBuild(?:-SPM)?(";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*)[0-9.]+(;)',
+                  rf'\g<1>{new_ff_url}\g<2>{new_ff_str}\3',
+                  updated,
+                  count=1,
+                  flags=re.S,
+              )
+              if new_ff_name != cur_ff_name:
+                  updated = updated.replace(
+                      f'XCRemoteSwiftPackageReference "{cur_ff_name}"',
+                      f'XCRemoteSwiftPackageReference "{new_ff_name}"',
+                  )
+
+          pbx_path.write_text(updated, encoding="utf-8")
+          print(json.dumps({
+              "action": "updated",
+              "cur_ae": cur_ae_str,
+              "latest_ae": latest_str,
+              "cur_ff": f"{cur_ff_name} {cur_ff_str}",
+              "new_ff": f"{new_ff_name} {new_ff_str}",
+          }))
+          PY
+          )"
+
+          echo "AetherEngine check result: ${result}"
+          action="$(jq -r '.action' <<< "${result}")"
+          cur_ae="$(jq -r '.cur_ae // empty' <<< "${result}")"
+          latest_ae="$(jq -r '.latest_ae // empty' <<< "${result}")"
+          cur_ff="$(jq -r '.cur_ff // empty' <<< "${result}")"
+          new_ff="$(jq -r '.new_ff // empty' <<< "${result}")"
+
+          if [[ "${action}" == "updated" ]]; then
+            git add "${pbx}"
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(player): update AetherEngine ${cur_ae} -> ${latest_ae} (${new_ff})"
+              git push origin "HEAD:${RELEASE_BRANCH}"
+            fi
+            echo "updated=true" >> "${GITHUB_OUTPUT}"
+            echo "major_pending=false" >> "${GITHUB_OUTPUT}"
+          elif [[ "${action}" == "major" ]]; then
+            issue_title="[Auto-Sync] AetherEngine major update ${cur_ae} -> ${latest_ae}"
+            issue_body="$(cat <<EOF
+          A new major release of \`${AETHER_REPO}\` is available: **\`${latest_ae}\`** (currently pinned to **\`${cur_ae}\`**).
+
+          - **Release:** ${latest_url}
+          - **Changelog:** https://github.com/${AETHER_REPO}/blob/${latest_tag}/CHANGELOG.md
+          - **FFmpeg package:** \`${cur_ff}\` → \`${new_ff}\`
+          - **Workflow run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          Major versions may include breaking Swift API or SwiftPM dependency changes. Please update \`iosApp/iosApp.xcodeproj/project.pbxproj\` and any affected code in \`iosApp/iosApp/Player/\`, validate with a Debug build, and publish a Release IPA.
+          EOF
+            )"
+            existing_num="$(gh issue list --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --state open --json number,title --jq "map(select(.title | startswith(\"[Auto-Sync] AetherEngine major update\"))) | .[0].number // empty")"
+            if [[ -n "${existing_num}" ]]; then
+              gh issue edit "${existing_num}" --repo "${GITHUB_REPOSITORY}" --title "${issue_title}" --body "${issue_body}"
+            else
+              gh issue create --repo "${GITHUB_REPOSITORY}" --label auto-sync-needed --title "${issue_title}" --body "${issue_body}"
+            fi
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            echo "major_pending=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "updated=false" >> "${GITHUB_OUTPUT}"
+            echo "major_pending=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Check if release build is needed
         id: check
         env:
           MERGE_CONFLICT: ${{ steps.merge.outputs.conflict }}
+          AETHER_UPDATED: ${{ steps.aether.outputs.updated }}
         run: |
           if [[ "${MERGE_CONFLICT}" == "true" ]]; then
             echo "needs_build=false" >> "${GITHUB_OUTPUT}"
@@ -292,11 +475,11 @@ jobs:
             [.apps[]? | select(.bundleIdentifier == "com.nuvio.aether") | .versions[]? | select(.version == $v and .buildVersion == $b)] | length > 0
           ' store.json 2>/dev/null || echo "false")"
 
-          echo "tag=${tag} build=${build_version} release_exists=${release_exists} store_has_exact=${store_has_exact} force=${FORCE_BUILD} dry_run=${DRY_RUN}"
+          echo "tag=${tag} build=${build_version} release_exists=${release_exists} store_has_exact=${store_has_exact} aether_updated=${AETHER_UPDATED} force=${FORCE_BUILD} dry_run=${DRY_RUN}"
 
           if [[ "${DRY_RUN}" == "true" ]]; then
             echo "needs_build=false" >> "${GITHUB_OUTPUT}"
-          elif [[ "${FORCE_BUILD}" == "true" || "${release_exists}" != "true" || "${store_has_exact}" != "true" ]]; then
+          elif [[ "${FORCE_BUILD}" == "true" || "${AETHER_UPDATED}" == "true" || "${release_exists}" != "true" || "${store_has_exact}" != "true" ]]; then
             echo "needs_build=true" >> "${GITHUB_OUTPUT}"
           else
             echo "needs_build=false" >> "${GITHUB_OUTPUT}"
@@ -612,6 +795,10 @@ jobs:
               source_url = f"https://github.com/{repo}/raw/refs/heads/{branch}/store.json"
               frameworks_str = ", ".join(sorted_frameworks)
 
+              pbx_text = Path("iosApp/iosApp.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+              m_ae = re.search(r'repositoryURL\s*=\s*"https://github\.com/superuser404notfound/AetherEngine";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*([0-9.]+);', pbx_text, re.S)
+              aether_min = m_ae.group(1) if m_ae else "8.x"
+
               notes = textwrap.dedent(f"""\
                   ## SideStore / SideInstaller Source
 
@@ -623,7 +810,7 @@ jobs:
 
                   ## What's Changed
                   - Synced with **NuvioMobile-Enhanced `{short_version}`** (build `{build_version}`).
-                  - **AetherEngine 7.x** (`>= 7.87.0`) replacing `MPVKit`: Dolby Atmos / Spatial Audio, Dolby Vision (P5/7/8), HDR10+, VideoToolbox, seek-bar thumbnails, AudioSync, Anime4K Metal (iOS 26+), Night Mode + volume boost, PiP subtitle burn-in, and ClearKey multi-key.
+                  - **AetherEngine** (`>= {aether_min}`) replacing `MPVKit`: Dolby Atmos / Spatial Audio, Dolby Vision (P5/7/8), HDR10+, VideoToolbox, seek-bar thumbnails, AudioSync, Anime4K Metal (iOS 26+), Night Mode + volume boost, PiP subtitle burn-in, and ClearKey multi-key.
                   - Side-by-side identity (`{bundle_id}` + `{widget_bundle_id}`), requires **iOS {min_os}+**.
 
                   ## Known Limitations

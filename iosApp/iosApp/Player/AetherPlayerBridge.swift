@@ -836,50 +836,41 @@ final class AetherPlayerViewController: UIViewController {
             }
         }
 
-        do {
-            let instance = try AetherEngine()
-            // Bare AetherPlayerView (no AVPlayerViewController): let AetherEngine activate
-            // AVAudioSession at play() so E-AC-3 Dolby Atmos / Spatial Audio negotiates cleanly.
-            instance.nativeAudioSessionActivationEnabled = true
-            instance.deactivatesAudioSessionOnStop = true
-            instance.videoGravity = .resizeAspect
-            let renderer = self.pipSubtitleRenderer
-            instance.subtitleFrameOverlayProvider = { @Sendable ptsSeconds, frameSize, hasCachedOverlay in
-                renderer.renderOverlay(
-                    ptsSeconds: ptsSeconds,
-                    frameSize: frameSize,
-                    hasCachedOverlay: hasCachedOverlay
-                )
-            }
-            self.engine = instance
-
-            if PictureInPictureSession.isSupported {
-                let session = PictureInPictureSession(engine: instance)
-                session.canStartAutomaticallyFromInline = true
-                session.onRestoreUserInterface = { [weak self] completion in
-                    guard let self else {
-                        completion(false)
-                        return
-                    }
-                    if PlayerPictureInPictureParking.shared.restore(player: self, completion: completion) {
-                        return
-                    }
-                    completion(true)
-                }
-                self.pipSession = session
-                observePictureInPicture(session)
-            }
-
-            observeEngine(instance)
-            publishSnapshot()
-        } catch {
-            let message = "Failed to initialize AetherEngine: \(error.localizedDescription)"
-            InAppLogBridge.shared.error(tag: "Aether/iOS", message: message)
-            lastSnapshot.errorMessage = message
-            lastSnapshot.isLoading = false
-            lastSnapshot.isOpening = false
-            onSnapshotUpdate(lastSnapshot)
+        let instance = AetherEngine()
+        // Bare AetherPlayerView (no AVPlayerViewController): let AetherEngine activate
+        // AVAudioSession at play() so E-AC-3 Dolby Atmos / Spatial Audio negotiates cleanly.
+        instance.nativeAudioSessionActivationEnabled = true
+        instance.deactivatesAudioSessionOnStop = true
+        instance.videoGravity = .resizeAspect
+        let renderer = self.pipSubtitleRenderer
+        instance.subtitleFrameOverlayProvider = { @Sendable ptsSeconds, frameSize, hasCachedOverlay in
+            renderer.renderOverlay(
+                ptsSeconds: ptsSeconds,
+                frameSize: frameSize,
+                hasCachedOverlay: hasCachedOverlay
+            )
         }
+        self.engine = instance
+
+        if PictureInPictureSession.isSupported {
+            let session = PictureInPictureSession(engine: instance)
+            session.canStartAutomaticallyFromInline = true
+            session.onRestoreUserInterface = { [weak self] completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                if PlayerPictureInPictureParking.shared.restore(player: self, completion: completion) {
+                    return
+                }
+                completion(true)
+            }
+            self.pipSession = session
+            observePictureInPicture(session)
+        }
+
+        observeEngine(instance)
+        publishSnapshot()
     }
 
     private func observeEngine(_ engine: AetherEngine) {

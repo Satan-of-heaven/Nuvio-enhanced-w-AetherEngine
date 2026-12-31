@@ -168,6 +168,10 @@ jobs:
               source_url = f"https://github.com/{repo}/raw/refs/heads/{branch}/store.json"
               frameworks_str = ", ".join(sorted_frameworks)
 
+              pbx_text = Path("iosApp/iosApp.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+              m_ae = re.search(r'repositoryURL\s*=\s*"https://github\.com/superuser404notfound/AetherEngine";\s*requirement\s*=\s*\{[^}]*minimumVersion\s*=\s*([0-9.]+);', pbx_text, re.S)
+              aether_min = m_ae.group(1) if m_ae else "8.x"
+
               notes = textwrap.dedent(f"""\
                   ## SideStore / SideInstaller Source
 
@@ -179,7 +183,7 @@ jobs:
 
                   ## What's Changed
                   - Synced with **NuvioMobile-Enhanced `{short_version}`** (build `{build_version}`).
-                  - **AetherEngine 7.x** (`>= 7.87.0`) replacing `MPVKit`: Dolby Atmos / Spatial Audio, Dolby Vision (P5/7/8), HDR10+, VideoToolbox, seek-bar thumbnails, AudioSync, Anime4K Metal (iOS 26+), Night Mode + volume boost, PiP subtitle burn-in, and ClearKey multi-key.
+                  - **AetherEngine** (`>= {aether_min}`) replacing `MPVKit`: Dolby Atmos / Spatial Audio, Dolby Vision (P5/7/8), HDR10+, VideoToolbox, seek-bar thumbnails, AudioSync, Anime4K Metal (iOS 26+), Night Mode + volume boost, PiP subtitle burn-in, and ClearKey multi-key.
                   - Side-by-side identity (`{bundle_id}` + `{widget_bundle_id}`), requires **iOS {min_os}+**.
 
                   ## Known Limitations

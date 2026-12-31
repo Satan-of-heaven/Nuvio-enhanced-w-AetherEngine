@@ -60,10 +60,10 @@ This fork only builds iOS IPAs with AetherEngine. For Android APKs or standard `
 Everything from Nuvio Mobile and Nuvio Enhanced stays intact (see [what Enhanced adds](https://github.com/luqmanfadlli/NuvioMobile-Enhanced#what-enhanced-adds) and [Enhanced releases](https://github.com/luqmanfadlli/NuvioMobile-Enhanced/releases) for the full upstream changelog).
 
 ### Added in Nuvio Aether
-- **AetherEngine 7.x (`>= 7.87.0`) + FFmpegBuild (`>= 4.4.0`):** replaces `MPVKit` on iOS for native E-AC-3 Dolby Atmos / multichannel Spatial Audio, Dolby Vision Profiles 5/7/8, HDR10+, and VideoToolbox hardware decode.
+- **AetherEngine 8.x (`>= 8.0.0`) + FFmpegBuild-SPM (`>= 4.5.0`):** replaces `MPVKit` on iOS for native E-AC-3 Dolby Atmos / multichannel Spatial Audio, Dolby Vision Profiles 5/7/8, HDR10+, and VideoToolbox hardware decode.
 - **iOS playback hook parity:** seek-bar thumbnails (with HLS fallback and low-memory cache flushing), AudioSync spot decoder, Anime4K Metal line-art upscaling (iOS 26+ devices), GPU deinterlace/decomb, `libass`-style subtitle overlay with Hebrew RTL fix and CoreText PiP subtitle burn-in, Night Mode + 0–200% volume boost (preserving Atmos passthrough when volume ≤ 100% and Night Mode is off), multi-key ClearKey, and immediate audio language switching.
 - **Trakt PKCE / device-code sign-in:** secret-less device-code auth on `auth.trakt.tv` so connecting Trakt works without colliding with `nuvio://` on Nuvio Enhanced.
-- **Fork isolation & auto-sync:** `com.nuvio.aether` identity, fork-only in-app updater (defaults to Beta), and a 6-hour GitHub Actions workflow syncing from `luqmanfadlli/NuvioMobile-Enhanced:enhanced`.
+- **Fork isolation & auto-sync:** `com.nuvio.aether` identity, fork-only in-app updater (defaults to Beta), and a 6-hour GitHub Actions workflow tracking both `luqmanfadlli/NuvioMobile-Enhanced:enhanced` and `superuser404notfound/AetherEngine` releases.
 
 ### Known limitations
 - **iOS 17.4+** minimum.
@@ -88,7 +88,7 @@ git checkout enhanced
 
 ### Staying in sync
 
-This fork tracks `luqmanfadlli/NuvioMobile-Enhanced` (`enhanced`) automatically every 6 hours via [`.github/workflows/sync-upstream-and-release.yml`](.github/workflows/sync-upstream-and-release.yml).
+This fork tracks `luqmanfadlli/NuvioMobile-Enhanced` (`enhanced`) and `superuser404notfound/AetherEngine` releases automatically every 6 hours via [`.github/workflows/sync-upstream-and-release.yml`](.github/workflows/sync-upstream-and-release.yml).
 
 ---
 
@@ -96,7 +96,7 @@ This fork tracks `luqmanfadlli/NuvioMobile-Enhanced` (`enhanced`) automatically 
 
 - [NuvioMedia/NuvioMobile](https://github.com/NuvioMedia/NuvioMobile) — original Nuvio app ([support upstream](https://nuvio.tv/support)).
 - [luqmanfadlli/NuvioMobile-Enhanced](https://github.com/luqmanfadlli/NuvioMobile-Enhanced) — parent fork (UI, Smart Streams, Live TV, SportsHub, downloads, and more).
-- [superuser404notfound/AetherEngine](https://github.com/superuser404notfound/AetherEngine) (LGPL-3.0 + Apple Store/DRM Exception) and [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) (LGPL-2.1) — iOS playback engine.
+- [superuser404notfound/AetherEngine](https://github.com/superuser404notfound/AetherEngine) (LGPL-3.0 + Apple Store/DRM Exception) and [FFmpegBuild-SPM](https://github.com/superuser404notfound/FFmpegBuild-SPM) / [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) (LGPL-2.1) — iOS playback engine.
 - [homelessbrian/NuvioPlusIPTV-Mobile](https://github.com/homelessbrian/NuvioPlusIPTV-Mobile) (GPL-3.0) — SportsHub and channel groups inspiration.
 
 ## License

@@ -298,7 +298,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				F1E2D3C4B5A6F7E8D9C0B1A2 /* XCRemoteSwiftPackageReference "AetherEngine" */,
-				B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */,
+				B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */,
 				75DBC0B8F3AD53303D6E38D2 /* XCRemoteSwiftPackageReference "sherpa-onnx" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -783,15 +783,15 @@
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 7.87.0;
+				minimumVersion = 8.0.0;
 			};
 		};
-		B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */ = {
+		B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/superuser404notfound/FFmpegBuild";
+			repositoryURL = "https://github.com/superuser404notfound/FFmpegBuild-SPM";
 			requirement = {
 				kind = upToNextMinorVersion;
-				minimumVersion = 4.4.0;
+				minimumVersion = 4.5.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -809,22 +809,22 @@
 		};
 		B1C2D3E4F5A6B7C8D9E0F111 /* AetherLibavcodec */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */;
+			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */;
 			productName = AetherLibavcodec;
 		};
 		B1C2D3E4F5A6B7C8D9E0F112 /* AetherLibavformat */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */;
+			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */;
 			productName = AetherLibavformat;
 		};
 		B1C2D3E4F5A6B7C8D9E0F113 /* AetherLibavutil */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */;
+			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */;
 			productName = AetherLibavutil;
 		};
 		B1C2D3E4F5A6B7C8D9E0F114 /* AetherLibswresample */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild" */;
+			package = B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */;
 			productName = AetherLibswresample;
 		};
 /* End XCSwiftPackageProductDependency section */
