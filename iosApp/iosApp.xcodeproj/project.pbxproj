@@ -783,7 +783,7 @@
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 8.0.0;
+				minimumVersion = 8.1.0;
 			};
 		};
 		B1C2D3E4F5A6B7C8D9E0F101 /* XCRemoteSwiftPackageReference "FFmpegBuild-SPM" */ = {
