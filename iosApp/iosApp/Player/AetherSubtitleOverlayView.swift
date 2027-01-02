@@ -64,6 +64,7 @@ struct AetherSubtitleStyle: Equatable {
 struct SubtitleUpdateText {
     let plainText: String
     let assText: String
+    let activeCueStartSeconds: Double?
 }
 
 /// Thread-safe value snapshot of `AetherSubtitleStyle` for CoreText PiP rendering.
@@ -237,7 +238,8 @@ final class AetherSubtitleOverlayView: UIView {
     }
 
     /// Updates visible cues for `currentTime` (source PTS) adjusted by `delaySeconds`.
-    /// Returns both stripped plain text (for `sub-text`) and ASS-tagged text (for `StyledSubtitleOverlay`).
+    /// Returns stripped plain text (for `sub-text`), ASS-tagged text (for `StyledSubtitleOverlay`),
+    /// and the active text cue start time in seconds (for `sub-start`).
     @discardableResult
     func update(
         cues: [SubtitleCue],
@@ -260,10 +262,28 @@ final class AetherSubtitleOverlayView: UIView {
             layoutCues()
         }
 
+        let activeCueStartSeconds = matching.last(where: { cue in
+            if case .image = cue.body { return false }
+            return true
+        })?.startTime
+
         return SubtitleUpdateText(
             plainText: combinedPlainText(from: matching),
-            assText: combinedAssText(from: matching)
+            assText: combinedAssText(from: matching),
+            activeCueStartSeconds: activeCueStartSeconds
         )
+    }
+
+    static func activePlainText(
+        in cues: [SubtitleCue],
+        at currentTime: Double,
+        delaySeconds: Double,
+        stripSdh: Bool
+    ) -> String {
+        guard !cues.isEmpty else { return "" }
+        let lookupTime = currentTime - delaySeconds
+        let matching = SubtitleTextSanitizer.activeCues(in: cues, at: lookupTime)
+        return extractPlainText(from: matching, stripSdh: stripSdh)
     }
 
     func clear() {
@@ -670,15 +690,19 @@ final class AetherSubtitleOverlayView: UIView {
     }
 
     private func combinedPlainText(from cues: [SubtitleCue]) -> String {
+        Self.extractPlainText(from: cues, stripSdh: style.stripSdh)
+    }
+
+    private static func extractPlainText(from cues: [SubtitleCue], stripSdh: Bool) -> String {
         var lines: [String] = []
         for cue in cues {
             switch cue.body {
             case .text(let raw):
-                let cleaned = SubtitleTextSanitizer.sanitize(raw, stripSdh: style.stripSdh)
+                let cleaned = SubtitleTextSanitizer.sanitize(raw, stripSdh: stripSdh)
                 if !cleaned.isEmpty { lines.append(cleaned) }
             case .richText(let runs):
                 let joined = runs
-                    .map { style.stripSdh ? SubtitleTextSanitizer.stripSdhMarkers($0.text) : $0.text }
+                    .map { stripSdh ? SubtitleTextSanitizer.stripSdhMarkers($0.text) : $0.text }
                     .joined()
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !joined.isEmpty { lines.append(joined) }

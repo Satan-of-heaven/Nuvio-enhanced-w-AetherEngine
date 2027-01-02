@@ -35,6 +35,9 @@ struct AetherBridgeStateSnapshot {
     var isEnded: Bool = false
     var durationMs: Int64 = 0
     var positionMs: Int64 = 0
+    var positionSampleMs: Int64 = 0
+    var positionSampleTime: CFTimeInterval = 0
+    var positionSampleRate: Double = 0.0
     var bufferedMs: Int64 = 0
     var playbackSpeed: Float = 1.0
     var volume: Float = 1.0
@@ -111,9 +114,18 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     @MainActor
     private func ensurePlayerViewControllerOnMain() -> AetherPlayerViewController {
         if let playerVC { return playerVC }
-        let vc = AetherPlayerViewController { [weak self] updated in
-            self?.updateSnapshot { $0 = updated }
-        }
+        let vc = AetherPlayerViewController(
+            onSnapshotUpdate: { [weak self] updated in
+                self?.updateSnapshot { $0 = updated }
+            },
+            onPositionSample: { [weak self] ms, sampledAt, rate in
+                self?.updateSnapshot { snap in
+                    snap.positionSampleMs = ms
+                    snap.positionSampleTime = sampledAt
+                    snap.positionSampleRate = rate
+                }
+            }
+        )
         vc.setKeyboardShortcutsEnabled(keyboardShortcutsEnabled)
         vc.setKeyboardShortcutHandler(keyboardShortcutHandler)
         vc.systemControlHandler = systemControlHandler
@@ -459,6 +471,10 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
         runOnMain { $0.setSubtitleDelayMs(Int(delayMs)) }
     }
 
+    func selectSecondSubtitleTrack(trackId: Int32, delayMs: Int32) {
+        runOnMain { $0.selectSecondSubtitle(Int(trackId), delayMs: Int(delayMs)) }
+    }
+
     func setSubtitleTextHandler(handler: SubtitleTextHandler?) {
         subtitleTextHandler = handler
         runOnMain { $0.subtitleTextHandler = handler }
@@ -504,6 +520,15 @@ final class AetherPlayerBridgeImpl: NSObject, NuvioPlayerBridge {
     func getIsEnded() -> Bool { readSnapshot { $0.isEnded } }
     func getDurationMs() -> Int64 { readSnapshot { $0.durationMs } }
     func getPositionMs() -> Int64 { readSnapshot { $0.positionMs } }
+    func getLivePositionMs() -> Int64 {
+        readSnapshot { snap in
+            guard snap.positionSampleTime > 0, snap.positionSampleRate > 0 else {
+                return snap.positionSampleMs
+            }
+            let elapsedMs = max(0.0, CACurrentMediaTime() - snap.positionSampleTime) * snap.positionSampleRate * 1000.0
+            return snap.positionSampleMs + Int64(elapsedMs)
+        }
+    }
     func networkSpeedBytesPerSecond() -> Int64 { readSnapshot { $0.networkSpeedBytesPerSecond } }
     func getBufferedMs() -> Int64 { readSnapshot { $0.bufferedMs } }
     func getPlaybackSpeed() -> Float { readSnapshot { $0.playbackSpeed } }
@@ -666,6 +691,7 @@ private struct EffectiveVideoOptions: Equatable {
 final class AetherPlayerViewController: UIViewController {
 
     private let onSnapshotUpdate: (AetherBridgeStateSnapshot) -> Void
+    private let onPositionSample: ((Int64, CFTimeInterval, Double) -> Void)?
 
     private var engine: AetherEngine?
     private let playerView = AetherPlayerView()
@@ -713,9 +739,13 @@ final class AetherPlayerViewController: UIViewController {
     private var currentAudioShaping: AudioShaping = AudioShaping()
 
     private var subtitleDelaySeconds: Double = 0.0
+    private var secondSubtitle: (trackId: Int, delayMs: Int)?
+    private var secondSubtitleDelaySeconds: Double = 0.0
     private var currentSubtitleStyle = AetherSubtitleStyle()
     private var lastReportedSubtitleText: String = ""
     private var lastActivePlainSubtitleText: String = ""
+    private var lastActiveSecondaryPlainSubtitleText: String = ""
+    private var lastActiveMainSubtitleStartSeconds: Double? = nil
     private var lastReportedAssOverride: String = "no"
     private var pendingExternalSubtitleUrl: String?
     private var addedExternalTracksByUrl: [String: Int] = [:]
@@ -734,8 +764,12 @@ final class AetherPlayerViewController: UIViewController {
     private var isVisibleForImmersiveUI = false
     private var hasInstalledLogBridge = false
 
-    init(onSnapshotUpdate: @escaping (AetherBridgeStateSnapshot) -> Void) {
+    init(
+        onSnapshotUpdate: @escaping (AetherBridgeStateSnapshot) -> Void,
+        onPositionSample: ((Int64, CFTimeInterval, Double) -> Void)? = nil
+    ) {
         self.onSnapshotUpdate = onSnapshotUpdate
+        self.onPositionSample = onPositionSample
         super.init(nibName: nil, bundle: nil)
         setupEngine()
     }
@@ -904,6 +938,14 @@ final class AetherPlayerViewController: UIViewController {
             }
             .store(in: &cancellables)
 
+        // Sample clock at ~10 Hz for smooth dual-subtitle timing without spamming full snapshots.
+        engine.clock.$currentTime
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.publishPositionSample()
+            }
+            .store(in: &cancellables)
+
         // Throttle playback clock to ~250 ms for Compose snapshot and Now Playing sync.
         engine.clock.$currentTime
             .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
@@ -932,6 +974,23 @@ final class AetherPlayerViewController: UIViewController {
             .sink { [weak self] _ in
                 self?.syncPiPSubtitleRenderer(invalidate: true)
                 self?.refreshSubtitles()
+            }
+            .store(in: &cancellables)
+
+        engine.$secondarySubtitleCues
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshSubtitles()
+            }
+            .store(in: &cancellables)
+
+        engine.$activeSecondarySubtitleTrackIndex
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.tracksGeneration &+= 1
+                self.refreshSubtitles()
+                self.publishSnapshot()
             }
             .store(in: &cancellables)
 
@@ -1045,6 +1104,7 @@ final class AetherPlayerViewController: UIViewController {
     ) {
         guard !isDestroyed, engine != nil else { return }
 
+        let isSameSourceRetry = currentSourceUrl == urlString
         currentSourceUrl = urlString
         currentAudioUrl = audioUrl
         currentRequestHeaders = requestHeaders
@@ -1082,6 +1142,12 @@ final class AetherPlayerViewController: UIViewController {
         pipSubtitleRenderer.clear()
         engine?.invalidateSubtitleFrameOverlay()
         lastActivePlainSubtitleText = ""
+        lastActiveSecondaryPlainSubtitleText = ""
+        lastActiveMainSubtitleStartSeconds = nil
+        if !isSameSourceRetry {
+            secondSubtitle = nil
+            secondSubtitleDelaySeconds = 0.0
+        }
         reportSubtitleTextIfChanged("")
 
         let initialSubtitles = buildInitialExternalSubtitles(subtitles, fallbackHeaders: requestHeaders)
@@ -1171,6 +1237,10 @@ final class AetherPlayerViewController: UIViewController {
                 if let pendingSubUrl = self.pendingExternalSubtitleUrl {
                     self.pendingExternalSubtitleUrl = nil
                     self.addSubtitleUrl(pendingSubUrl)
+                }
+
+                if let second = self.secondSubtitle {
+                    self.applySecondSubtitleTrackOnEngine(second.trackId)
                 }
 
                 self.syncPiPSubtitleRenderer(invalidate: true)
@@ -1787,10 +1857,14 @@ final class AetherPlayerViewController: UIViewController {
         var preservedName: String? = MPVSubtitleRtlFix.displayName(for: replacedUrl)
         var preservedLang: String? = nil
         var wasSelected = !preserveSelection
+        var wasSecondarySelected = false
 
         if let oldId = addedExternalTracksByUrl[replacedUrl] {
             if engine.activeSubtitleTrackIndex == oldId {
                 wasSelected = true
+            }
+            if secondSubtitle?.trackId == oldId || engine.activeSecondarySubtitleTrackIndex == oldId {
+                wasSecondarySelected = true
             }
             if let existing = engine.subtitleTracks.first(where: { $0.id == oldId }) {
                 preservedName = existing.name
@@ -1811,6 +1885,10 @@ final class AetherPlayerViewController: UIViewController {
         externalTrackIds.insert(added.id)
         if wasSelected {
             engine.selectSubtitleTrack(index: added.id)
+        }
+        if wasSecondarySelected {
+            secondSubtitle = (trackId: added.id, delayMs: secondSubtitle?.delayMs ?? Int((secondSubtitleDelaySeconds * 1000.0).rounded()))
+            applySecondSubtitleTrackOnEngine(added.id)
         }
         tracksGeneration &+= 1
         syncPiPSubtitleRenderer(invalidate: true)
@@ -1851,6 +1929,46 @@ final class AetherPlayerViewController: UIViewController {
         syncPiPSubtitleRenderer(invalidate: true)
         refreshSubtitles()
         publishSnapshot()
+    }
+
+    func selectSecondSubtitle(_ trackId: Int, delayMs: Int) {
+        if trackId < 0 {
+            let hadSelection = secondSubtitle != nil || (engine?.isSecondarySubtitleActive ?? false)
+            secondSubtitle = nil
+            secondSubtitleDelaySeconds = 0.0
+            lastActiveSecondaryPlainSubtitleText = ""
+            guard hadSelection else { return }
+            engine?.clearSecondarySubtitle()
+            tracksGeneration &+= 1
+            refreshSubtitles()
+            publishSnapshot()
+            return
+        }
+
+        let previousTrackId = secondSubtitle?.trackId
+        secondSubtitle = (trackId: trackId, delayMs: delayMs)
+        secondSubtitleDelaySeconds = Double(delayMs) / 1000.0
+        guard hasOpenedAnySource, let engine, engine.state != .idle, engine.state != .loading else {
+            return
+        }
+        if previousTrackId != trackId || engine.activeSecondarySubtitleTrackIndex != trackId {
+            applySecondSubtitleTrackOnEngine(trackId)
+            tracksGeneration &+= 1
+        }
+        refreshSubtitles()
+        publishSnapshot()
+    }
+
+    private func applySecondSubtitleTrackOnEngine(_ trackId: Int) {
+        guard let engine, !isDestroyed else { return }
+        if engine.canSelectSecondarySubtitleTrack(index: trackId) {
+            engine.selectSecondarySubtitleTrack(index: trackId)
+        } else {
+            InAppLogBridge.shared.warn(
+                tag: "Aether/iOS",
+                message: "Secondary subtitle track \(trackId) cannot be decoded on current AetherEngine route"
+            )
+        }
     }
 
     func applySubtitleStyle(
@@ -1934,8 +2052,27 @@ final class AetherPlayerViewController: UIViewController {
             videoSize: videoSize,
             videoGravity: engine.videoGravity
         )
+        let secondaryPlainText: String
+        if secondSubtitle != nil {
+            secondaryPlainText = AetherSubtitleOverlayView.activePlainText(
+                in: engine.secondarySubtitleCues,
+                at: engine.clock.sourceTime,
+                delaySeconds: secondSubtitleDelaySeconds,
+                stripSdh: effective.stripSdh
+            )
+        } else {
+            secondaryPlainText = ""
+        }
+        let changed = lastActivePlainSubtitleText != update.plainText
+            || lastActiveSecondaryPlainSubtitleText != secondaryPlainText
+            || lastActiveMainSubtitleStartSeconds != update.activeCueStartSeconds
         lastActivePlainSubtitleText = update.plainText
+        lastActiveSecondaryPlainSubtitleText = secondaryPlainText
+        lastActiveMainSubtitleStartSeconds = update.activeCueStartSeconds
         reportSubtitleTextIfChanged(effective.styledOverlay ? update.assText : "")
+        if changed {
+            publishSnapshot()
+        }
     }
 
     private func reportSubtitleTextIfChanged(_ text: String) {
@@ -2056,6 +2193,9 @@ final class AetherPlayerViewController: UIViewController {
         snap.isEnded = isEnded
         snap.durationMs = durationMs
         snap.positionMs = positionMs
+        snap.positionSampleMs = positionMs
+        snap.positionSampleTime = CACurrentMediaTime()
+        snap.positionSampleRate = isPlaying ? Double(currentSpeed) : 0.0
         snap.bufferedMs = bufferedMs
         snap.playbackSpeed = currentSpeed
         snap.volume = isMutedState ? 0.0 : savedUnmutedVolume
@@ -2075,6 +2215,19 @@ final class AetherPlayerViewController: UIViewController {
         lastSnapshot = snap
         onSnapshotUpdate(snap)
         syncNowPlaying()
+    }
+
+    private func publishPositionSample() {
+        guard let engine, !isDestroyed else { return }
+        let ms = engine.clock.currentTime.isFinite && engine.clock.currentTime > 0
+            ? Int64((engine.clock.currentTime * 1000.0).rounded())
+            : 0
+        let rate = engine.playbackPhase == .playing ? Double(currentSpeed) : 0.0
+        let sampledAt = CACurrentMediaTime()
+        lastSnapshot.positionSampleMs = ms
+        lastSnapshot.positionSampleTime = sampledAt
+        lastSnapshot.positionSampleRate = rate
+        onPositionSample?(ms, sampledAt, rate)
     }
 
     private func formattedAudioLabel(_ track: TrackInfo) -> String {
@@ -2214,7 +2367,12 @@ final class AetherPlayerViewController: UIViewController {
         props["time-pos"] = "\(engine.clock.currentTime)"
         props["duration"] = "\(engine.duration)"
         props["sid"] = engine.activeSubtitleTrackIndex.map { "\($0)" } ?? "no"
+        props["secondary-sid"] = secondSubtitle.map { "\($0.trackId)" } ?? "no"
         props["sub-text"] = lastActivePlainSubtitleText
+        props["secondary-sub-text"] = lastActiveSecondaryPlainSubtitleText
+        if let subStart = lastActiveMainSubtitleStartSeconds {
+            props["sub-start"] = "\(subStart)"
+        }
         let selectedCodec = selectedSub?.codec ?? ""
         let styledOverlayActive = currentSubtitleStyle.styledOverlay
             && SubtitleRendering.shared.supportsTextOverlay(codec: selectedCodec)
@@ -2361,6 +2519,10 @@ final class AetherPlayerViewController: UIViewController {
         subtitleOverlay.clear()
         pipSubtitleRenderer.clear()
         lastActivePlainSubtitleText = ""
+        lastActiveSecondaryPlainSubtitleText = ""
+        lastActiveMainSubtitleStartSeconds = nil
+        secondSubtitle = nil
+        secondSubtitleDelaySeconds = 0.0
         reportSubtitleTextIfChanged("")
 
         if let engine {
